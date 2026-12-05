@@ -58,37 +58,52 @@ HERDR_SOCKET_PATH=/path/to/herdr.sock HERDR_MCP_TOKEN="your-secret-token" npm st
 
 socket 解析顺序：`HERDR_SOCKET_PATH` > `HERDR_SESSION` > `XDG_CONFIG_HOME/herdr/herdr.sock` > `~/.config/herdr/herdr.sock`。
 
-## 工具清单（18 个）
+## 工具清单（28 个）
 
-**连通性与发现**
+所有工具均带 MCP annotations：只读工具 `readOnlyHint=true`，控制类工具 `readOnlyHint=false`，且全部 `destructiveHint=false`（避免 Gemini 等客户端弹出审批确认）。
+
+**连通性、发现与通知**
 
 - `herdr_ping` — 检查 Herdr 连通性、版本、protocol 与 capabilities
-- `herdr_workspace_list` — 列出所有 workspace
+- `herdr_session_snapshot` — 一次调用抓取整个会话快照（所有 workspace / tab / pane / agent）
+- `herdr_notification_show` — 在前台 Herdr UI 弹出通知（标题、正文、声音），用于任务完成或需要用户介入时提醒
+- `herdr_workspace_list` — 列出所有 workspace，含 ID、标签、pane/tab 数与汇总 agent 状态
 - `herdr_tab_list` — 列出 tab，可按 workspace 过滤
 - `herdr_pane_list` — 列出 pane，含 cwd / agent 类型 / 状态
+- `herdr_agent_list` — 列出所有 live agent，含唯一名称、pane_id、类型与生命周期状态
+- `herdr_agent_get` — 按名称或 pane_id 查看单个 agent
 
-**Pane 检查**
+**Workspace / Tab / Pane 检查**
 
 - `herdr_pane_get` — 单个 pane 的元数据与 agent 状态
 - `herdr_pane_layout` — 分割布局几何信息
-- `herdr_pane_read` — 读取 pane 输出（默认 `recent_unwrapped` / `text`）
+- `herdr_pane_process_info` — 查看 pane 的 shell PID 与前台进程，判断是否空闲可启动 agent
 
-**Pane 操作**
+**创建与变更**
 
+- `herdr_workspace_create` — 新建 workspace（返回 workspace、初始 tab 与 root_pane），默认 `focus=false`
+- `herdr_workspace_rename` — 重命名 workspace
+- `herdr_tab_create` — 在指定 workspace 新建 tab（返回 tab 与 root_pane），默认 `focus=false`
+- `herdr_tab_rename` — 重命名 tab
 - `herdr_pane_split` — 向右或向下分割 pane（默认 `focus=false`）
+- `herdr_pane_rename` — 设置或清除 pane 的可读标签
+
+**Pane 读写与等待**
+
+- `herdr_pane_read` — 读取 pane 输出（默认 `recent_unwrapped` / `text`）
 - `herdr_pane_run` — 向 pane 发送命令并回车
-- `herdr_pane_wait_output` — 等待输出匹配子串或正则
+- `herdr_pane_send_text` — 直接写入原始文本（绕过 agent 检测），可选 `submit=true` 自动回车（默认延迟 150ms）
+- `herdr_pane_send_keys` — 向 pane 发送逻辑按键（如 `Enter` / `esc` / `ctrl+c`）
+- `herdr_pane_wait_output` — 等待输出匹配子串或 Rust 正则（默认 `recent_unwrapped`，超时受 `HERDR_MCP_MAX_WAIT_MS` 限制）
 
 **Agent 生命周期与交互**
 
-- `herdr_agent_list` — 列出所有 live agent
-- `herdr_agent_get` — 按名称或 pane_id 查看单个 agent
 - `herdr_agent_start` — 在空闲 shell pane 中启动 agent，默认等待 interactive-ready
 - `herdr_agent_prompt` — 提交 prompt（默认异步 `wait=false`）
-- `herdr_agent_wait` — 等待 agent 进入稳定状态
-- `herdr_agent_read` — 读取 agent 最近输出
-- `herdr_agent_send_keys` — 发送逻辑按键（如 `esc` / `ctrl+c` / `enter`）
-- `herdr_agent_rename` — 设置或清除 agent 的唯一名称
+- `herdr_agent_wait` — 等待 agent 进入稳定状态（默认 idle / done / blocked）
+- `herdr_agent_read` — 读取 agent 最近输出（默认 120 行）
+- `herdr_agent_send_keys` — 发送逻辑按键（如 `esc` / `ctrl+c` / `enter`），用于中断或应答审批 UI
+- `herdr_agent_rename` — 设置或清除 agent 的唯一名称（需匹配 `^[a-z][a-z0-9_-]{0,31}$`）
 
 ### 安全边界
 
@@ -99,7 +114,7 @@ socket 解析顺序：`HERDR_SOCKET_PATH` > `HERDR_SESSION` > `XDG_CONFIG_HOME/h
 - `tab.close`
 - `pane.close`
 
-此外：`herdr_pane_split` 默认不抢焦点（`focus=false`）；`herdr_agent_prompt` 默认异步返回，避免长任务拖垮 HTTP 请求。
+此外：`workspace_create` / `tab_create` / `pane_split` 默认不抢焦点（`focus=false`）；`herdr_agent_prompt` 默认异步返回，避免长任务拖垮 HTTP 请求；`herdr_pane_send_text` / `herdr_pane_send_keys` 绕过 agent 检测直接操作 pane，主要用于 Herdr 尚未识别的 TUI agent。阻塞型调用（`agent_prompt` / `agent_wait` / `pane_wait_output`）的等待时间统一受 `HERDR_MCP_MAX_WAIT_MS` 上限约束。
 
 ## MCP 客户端接入
 
