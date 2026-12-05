@@ -58,16 +58,98 @@ async function startMockHerdr() {
             },
           };
           break;
+        case "workspace.create":
+          response = {
+            id: req.id,
+            result: {
+              type: "workspace_created",
+              workspace: {
+                workspace_id: "w9",
+                number: 9,
+                label: (req.params.label as string) ?? "new-ws",
+                focused: Boolean(req.params.focus),
+                pane_count: 1,
+                tab_count: 1,
+                active_tab_id: "w9:t1",
+                agent_status: "unknown",
+              },
+              tab: {
+                tab_id: "w9:t1",
+                workspace_id: "w9",
+                number: 1,
+                label: "main",
+                focused: false,
+                pane_count: 1,
+                agent_status: "unknown",
+              },
+              root_pane: {
+                pane_id: "w9:p1",
+                terminal_id: "t91",
+                workspace_id: "w9",
+                tab_id: "w9:t1",
+                focused: false,
+                agent_status: "unknown",
+                revision: 1,
+              },
+            },
+          };
+          break;
+        case "tab.create":
+          response = {
+            id: req.id,
+            result: {
+              type: "tab_created",
+              tab: {
+                tab_id: "w9:t2",
+                workspace_id: (req.params.workspace_id as string) ?? "w9",
+                number: 2,
+                label: (req.params.label as string) ?? "tab-2",
+                focused: Boolean(req.params.focus),
+                pane_count: 1,
+                agent_status: "unknown",
+              },
+              root_pane: {
+                pane_id: "w9:p2",
+                terminal_id: "t92",
+                workspace_id: (req.params.workspace_id as string) ?? "w9",
+                tab_id: "w9:t2",
+                focused: false,
+                agent_status: "unknown",
+                revision: 1,
+              },
+            },
+          };
+          break;
+        case "workspace.rename":
+        case "tab.rename":
+        case "pane.rename":
+          response = { id: req.id, result: { type: "ok" } };
+          break;
+        case "pane.process_info":
+          response = {
+            id: req.id,
+            result: {
+              type: "pane_process_info",
+              process_info: { pane_id: req.params.pane_id, shell_pid: 1234, foreground_processes: [] },
+            },
+          };
+          break;
+        case "session.snapshot":
+          response = { id: req.id, result: { type: "session_snapshot", snapshot: { workspaces: [] } } };
+          break;
+        case "notification.show":
+          response = { id: req.id, result: { type: "notification_show", shown: true, reason: "shown" } };
+          break;
         case "pane.split":
           response = {
             id: req.id,
             result: {
               type: "pane_info",
               pane: {
-                pane_id: "w1:p2",
+                pane_id: req.params.target_pane_id === "w9:p2" ? "w9:p3" : "w1:p2",
                 terminal_id: "t2",
-                workspace_id: "w1",
-                tab_id: "w1:t1",
+                workspace_id: req.params.target_pane_id === "w9:p2" ? "w9" : "w1",
+                tab_id: req.params.target_pane_id === "w9:p2" ? "w9:t2" : "w1:t1",
                 focused: false,
                 agent_status: "unknown",
                 revision: 1,
@@ -229,11 +311,16 @@ describe("MCP Streamable HTTP server", () => {
         };
       };
       const names = new Set(listBody.result.tools.map((t) => t.name));
-      assert.equal(names.size, 20);
-      assert.ok(names.has("herdr_agent_prompt"));
+      assert.equal(names.size, 28);
+      assert.ok(names.has("herdr_workspace_create"));
+      assert.ok(names.has("herdr_tab_create"));
       assert.ok(names.has("herdr_pane_split"));
       assert.ok(names.has("herdr_pane_send_text"));
       assert.ok(names.has("herdr_pane_send_keys"));
+      assert.ok(names.has("herdr_session_snapshot"));
+      assert.ok(names.has("herdr_pane_process_info"));
+      assert.ok(names.has("herdr_notification_show"));
+      assert.ok(names.has("herdr_agent_prompt"));
       assert.ok(names.has("herdr_agent_start"));
       assert.ok(!names.has("herdr_server_stop"));
       assert.ok(!names.has("herdr_pane_close"));
@@ -361,6 +448,68 @@ describe("MCP Streamable HTTP server", () => {
       });
       const sendKeysBody = (await sendKeysRes.json()) as { result: { isError: boolean } };
       assert.equal(sendKeysBody.result.isError, false);
+
+      // 8d. Full topology chain: workspace_create -> tab_create -> pane_split
+      const wsCreateRes = await fetch(running.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 8,
+          method: "tools/call",
+          params: {
+            name: "herdr_workspace_create",
+            arguments: { label: "demo-ws", cwd: "/tmp" },
+          },
+        }),
+      });
+      const wsCreateBody = (await wsCreateRes.json()) as {
+        result: { isError: boolean; structuredContent: { workspace: { workspace_id: string } } };
+      };
+      assert.equal(wsCreateBody.result.isError, false);
+      const createdWsId = wsCreateBody.result.structuredContent.workspace.workspace_id;
+      assert.equal(createdWsId, "w9");
+      assert.equal(mock.recorded.find((r) => r.method === "workspace.create")?.params.focus, false);
+
+      const tabCreateRes = await fetch(running.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 9,
+          method: "tools/call",
+          params: {
+            name: "herdr_tab_create",
+            arguments: { workspace_id: createdWsId, label: "cbc-tab", cwd: "/tmp" },
+          },
+        }),
+      });
+      const tabCreateBody = (await tabCreateRes.json()) as {
+        result: { isError: boolean; structuredContent: { root_pane: { pane_id: string } } };
+      };
+      assert.equal(tabCreateBody.result.isError, false);
+      const tabRootPaneId = tabCreateBody.result.structuredContent.root_pane.pane_id;
+      assert.equal(tabRootPaneId, "w9:p2");
+      assert.equal(mock.recorded.find((r) => r.method === "tab.create")?.params.focus, false);
+
+      const splitNewTabRes = await fetch(running.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 10,
+          method: "tools/call",
+          params: {
+            name: "herdr_pane_split",
+            arguments: { target_pane_id: tabRootPaneId, direction: "right", cwd: "/tmp" },
+          },
+        }),
+      });
+      const splitNewTabBody = (await splitNewTabRes.json()) as {
+        result: { isError: boolean; structuredContent: { pane: { pane_id: string } } };
+      };
+      assert.equal(splitNewTabBody.result.isError, false);
+      assert.equal(splitNewTabBody.result.structuredContent.pane.pane_id, "w9:p3");
 
       // 9. GET /mcp -> 405, DELETE /mcp -> 204
       const getRes = await fetch(running.url, { method: "GET", headers });

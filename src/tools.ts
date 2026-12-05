@@ -57,6 +57,43 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
     annotations: READ_ONLY_ANNOTATIONS,
   },
   {
+    name: "herdr_session_snapshot",
+    description:
+      "Fetch a full snapshot of the active Herdr session (all workspaces, tabs, panes, and agents) in one call.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "herdr_notification_show",
+    description:
+      "Show a toast notification in the foreground Herdr UI (useful when an external agent finishes a task or needs user attention).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: {
+          type: "string",
+          description: "Notification title.",
+        },
+        body: {
+          type: "string",
+          description: "Optional notification body text.",
+        },
+        sound: {
+          type: "string",
+          enum: ["none", "done", "request"],
+          description: "Optional notification sound. Defaults to 'none'.",
+        },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
     name: "herdr_workspace_list",
     description:
       "List all Herdr workspaces with their IDs, labels, pane/tab counts, and rolled-up agent status.",
@@ -66,6 +103,59 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "herdr_workspace_create",
+    description:
+      "Create a new Herdr workspace (returns workspace, initial tab, and root_pane). Defaults focus=false so it does not steal the user's UI focus.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        label: {
+          type: "string",
+          description: "Optional workspace label displayed in the sidebar.",
+        },
+        cwd: {
+          type: "string",
+          description: "Optional working directory for the initial root pane.",
+        },
+        source_workspace_id: {
+          type: "string",
+          description: "Optional existing workspace ID whose focused pane supplies follow-cwd policy.",
+        },
+        focus: {
+          type: "boolean",
+          description: "Whether to focus the new workspace. Defaults to false.",
+        },
+        env: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description: "Optional extra environment variables for the initial shell.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_workspace_rename",
+    description: "Rename an existing workspace.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace_id: {
+          type: "string",
+          description: "Explicit workspace ID (e.g. w1).",
+        },
+        label: {
+          type: "string",
+          description: "New workspace label.",
+        },
+      },
+      required: ["workspace_id", "label"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
   },
   {
     name: "herdr_tab_list",
@@ -81,6 +171,60 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "herdr_tab_create",
+    description:
+      "Create a new tab inside an explicit workspace (returns tab and root_pane). Defaults focus=false so it does not steal the user's UI focus.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace_id: {
+          type: "string",
+          description: "Explicit workspace ID (e.g. w1) where the tab will be created.",
+        },
+        label: {
+          type: "string",
+          description: "Optional tab label.",
+        },
+        cwd: {
+          type: "string",
+          description: "Optional working directory for the new tab's root pane.",
+        },
+        focus: {
+          type: "boolean",
+          description: "Whether to focus the new tab. Defaults to false.",
+        },
+        env: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description: "Optional extra environment variables for the root pane shell.",
+        },
+      },
+      required: ["workspace_id"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_tab_rename",
+    description: "Rename an existing tab.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tab_id: {
+          type: "string",
+          description: "Explicit tab ID (e.g. w1:t2).",
+        },
+        label: {
+          type: "string",
+          description: "New tab label.",
+        },
+      },
+      required: ["tab_id", "label"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
   },
   {
     name: "herdr_pane_list",
@@ -130,6 +274,43 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "herdr_pane_process_info",
+    description:
+      "Inspect the shell PID and foreground processes of a pane to check whether it is an idle shell ready for commands or agent start.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pane_id: {
+          type: "string",
+          description: "Explicit pane ID (e.g. w1:p1).",
+        },
+      },
+      required: ["pane_id"],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "herdr_pane_rename",
+    description: "Assign or clear a human-readable label for a pane.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pane_id: {
+          type: "string",
+          description: "Explicit pane ID (e.g. w1:p1).",
+        },
+        label: {
+          type: ["string", "null"],
+          description: "New pane label, or null to clear.",
+        },
+      },
+      required: ["pane_id"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
   },
   {
     name: "herdr_pane_read",
@@ -583,6 +764,24 @@ function optionalBoolean(args: Record<string, unknown>, key: string): boolean | 
   return val;
 }
 
+function optionalEnvMap(args: Record<string, unknown>, key = "env"): Record<string, string> | undefined {
+  const raw = args[key];
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Parameter '${key}' must be an object mapping strings to strings`);
+  }
+  const envMap: Record<string, string> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v !== "string") {
+      throw new Error(`Environment variable '${k}' must have a string value`);
+    }
+    envMap[k] = v;
+  }
+  return Object.keys(envMap).length > 0 ? envMap : undefined;
+}
+
 function parseReadSource(raw: unknown, fallback = "recent_unwrapped"): string {
   if (raw === undefined || raw === null) {
     return fallback;
@@ -666,8 +865,62 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           return okResult(result);
         }
 
+        case "herdr_session_snapshot": {
+          const result = await client.request("session.snapshot", {});
+          return okResult(result);
+        }
+
+        case "herdr_notification_show": {
+          const title = requireNonEmptyString(args, "title");
+          const body = optionalString(args, "body");
+          const sound = optionalString(args, "sound");
+          if (sound !== undefined && sound !== "none" && sound !== "done" && sound !== "request") {
+            throw new Error(`Invalid sound '${sound}'. Expected 'none', 'done', or 'request'`);
+          }
+          const params: Record<string, unknown> = { title };
+          if (body !== undefined) {
+            params.body = body;
+          }
+          if (sound !== undefined && sound !== "none") {
+            params.sound = sound;
+          }
+          const result = await client.request("notification.show", params);
+          return okResult(result);
+        }
+
         case "herdr_workspace_list": {
           const result = await client.request("workspace.list", {});
+          return okResult(result);
+        }
+
+        case "herdr_workspace_create": {
+          const params: Record<string, unknown> = {
+            focus: optionalBoolean(args, "focus") ?? false,
+          };
+          const label = optionalString(args, "label");
+          if (label !== undefined) {
+            params.label = label;
+          }
+          const cwd = optionalString(args, "cwd");
+          if (cwd !== undefined) {
+            params.cwd = cwd;
+          }
+          const source_workspace_id = optionalString(args, "source_workspace_id");
+          if (source_workspace_id !== undefined) {
+            params.source_workspace_id = source_workspace_id;
+          }
+          const envMap = optionalEnvMap(args);
+          if (envMap) {
+            params.env = envMap;
+          }
+          const result = await client.request("workspace.create", params);
+          return okResult(result);
+        }
+
+        case "herdr_workspace_rename": {
+          const workspace_id = requireNonEmptyString(args, "workspace_id");
+          const label = requireNonEmptyString(args, "label");
+          const result = await client.request("workspace.rename", { workspace_id, label });
           return okResult(result);
         }
 
@@ -675,6 +928,35 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           const workspace_id = optionalString(args, "workspace_id");
           const params = workspace_id ? { workspace_id } : {};
           const result = await client.request("tab.list", params);
+          return okResult(result);
+        }
+
+        case "herdr_tab_create": {
+          const workspace_id = requireNonEmptyString(args, "workspace_id");
+          const params: Record<string, unknown> = {
+            workspace_id,
+            focus: optionalBoolean(args, "focus") ?? false,
+          };
+          const label = optionalString(args, "label");
+          if (label !== undefined) {
+            params.label = label;
+          }
+          const cwd = optionalString(args, "cwd");
+          if (cwd !== undefined) {
+            params.cwd = cwd;
+          }
+          const envMap = optionalEnvMap(args);
+          if (envMap) {
+            params.env = envMap;
+          }
+          const result = await client.request("tab.create", params);
+          return okResult(result);
+        }
+
+        case "herdr_tab_rename": {
+          const tab_id = requireNonEmptyString(args, "tab_id");
+          const label = requireNonEmptyString(args, "label");
+          const result = await client.request("tab.rename", { tab_id, label });
           return okResult(result);
         }
 
@@ -694,6 +976,26 @@ export function createToolExecutor(options: ToolRegistryOptions) {
         case "herdr_pane_layout": {
           const pane_id = requireNonEmptyString(args, "pane_id");
           const result = await client.request("pane.layout", { pane_id });
+          return okResult(result);
+        }
+
+        case "herdr_pane_process_info": {
+          const pane_id = requireNonEmptyString(args, "pane_id");
+          const result = await client.request("pane.process_info", { pane_id });
+          return okResult(result);
+        }
+
+        case "herdr_pane_rename": {
+          const pane_id = requireNonEmptyString(args, "pane_id");
+          const label = args.label;
+          if (label !== undefined && label !== null && typeof label !== "string") {
+            throw new Error("Parameter 'label' must be a string or null");
+          }
+          const params: Record<string, unknown> = { pane_id };
+          if (typeof label === "string") {
+            params.label = label;
+          }
+          const result = await client.request("pane.rename", params);
           return okResult(result);
         }
 
