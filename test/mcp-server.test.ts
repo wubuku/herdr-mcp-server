@@ -76,6 +76,8 @@ async function startMockHerdr() {
           };
           break;
         case "pane.send_input":
+        case "pane.send_text":
+        case "pane.send_keys":
           response = { id: req.id, result: { type: "ok" } };
           break;
         case "agent.prompt":
@@ -227,9 +229,11 @@ describe("MCP Streamable HTTP server", () => {
         };
       };
       const names = new Set(listBody.result.tools.map((t) => t.name));
-      assert.equal(names.size, 18);
+      assert.equal(names.size, 20);
       assert.ok(names.has("herdr_agent_prompt"));
       assert.ok(names.has("herdr_pane_split"));
+      assert.ok(names.has("herdr_pane_send_text"));
+      assert.ok(names.has("herdr_pane_send_keys"));
       assert.ok(names.has("herdr_agent_start"));
       assert.ok(!names.has("herdr_server_stop"));
       assert.ok(!names.has("herdr_pane_close"));
@@ -311,6 +315,52 @@ describe("MCP Streamable HTTP server", () => {
       const readCall = mock.recorded.find((r) => r.method === "agent.read");
       assert.equal(readCall?.params.source, "recent_unwrapped");
       assert.equal(readCall?.params.lines, 120);
+
+      // 8b. herdr_pane_send_text with submit=true sends pane.send_text then pane.send_keys ['Enter']
+      const sendTextRes = await fetch(running.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 6,
+          method: "tools/call",
+          params: {
+            name: "herdr_pane_send_text",
+            arguments: {
+              pane_id: "w1:p2",
+              text: "Analyze the repo",
+              submit: true,
+              submit_delay_ms: 10,
+            },
+          },
+        }),
+      });
+      const sendTextBody = (await sendTextRes.json()) as {
+        result: { isError: boolean; structuredContent: { submitted: boolean } };
+      };
+      assert.equal(sendTextBody.result.isError, false);
+      assert.equal(sendTextBody.result.structuredContent.submitted, true);
+      const textIdx = mock.recorded.findIndex((r) => r.method === "pane.send_text");
+      const keysIdx = mock.recorded.findIndex((r) => r.method === "pane.send_keys");
+      assert.ok(textIdx >= 0 && keysIdx > textIdx);
+      assert.deepEqual(mock.recorded[keysIdx]?.params, { pane_id: "w1:p2", keys: ["Enter"] });
+
+      // 8c. herdr_pane_send_keys sends explicit keys directly
+      const sendKeysRes = await fetch(running.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 7,
+          method: "tools/call",
+          params: {
+            name: "herdr_pane_send_keys",
+            arguments: { pane_id: "w1:p2", keys: ["esc"] },
+          },
+        }),
+      });
+      const sendKeysBody = (await sendKeysRes.json()) as { result: { isError: boolean } };
+      assert.equal(sendKeysBody.result.isError, false);
 
       // 9. GET /mcp -> 405, DELETE /mcp -> 204
       const getRes = await fetch(running.url, { method: "GET", headers });

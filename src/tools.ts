@@ -226,6 +226,60 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
     annotations: CONTROL_ANNOTATIONS,
   },
   {
+    name: "herdr_pane_send_text",
+    description:
+      "Write raw text directly into a pane's input (bypassing agent detection). Useful for TUI agents that Herdr does not recognize for agent.prompt. Set submit=true to automatically send Enter after submit_delay_ms (default 150ms), or follow up with herdr_pane_send_keys(['Enter']).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pane_id: {
+          type: "string",
+          description: "Explicit pane ID (e.g. w1:p2).",
+        },
+        text: {
+          type: "string",
+          description: "Text to write into the pane.",
+        },
+        submit: {
+          type: "boolean",
+          description: "If true, sends Enter after writing text (with optional submit_delay_ms). Defaults to false.",
+        },
+        submit_delay_ms: {
+          type: "integer",
+          minimum: 0,
+          maximum: 5000,
+          description: "Delay in ms between sending text and sending Enter when submit=true (default 150, range 0..5000).",
+        },
+      },
+      required: ["pane_id", "text"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_pane_send_keys",
+    description:
+      "Send logical keys (e.g. ['Enter'], ['esc'], ['ctrl+c'], ['down', 'enter']) directly to a pane, bypassing agent detection.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pane_id: {
+          type: "string",
+          description: "Explicit pane ID (e.g. w1:p2).",
+        },
+        keys: {
+          type: "array",
+          minItems: 1,
+          items: { type: "string" },
+          description: "Logical key names validated by Herdr (e.g. Enter, esc, ctrl+c, tab, up, down).",
+        },
+      },
+      required: ["pane_id", "keys"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
     name: "herdr_pane_wait_output",
     description:
       "Wait until a pane's output matches a literal substring or Rust regex pattern, or until timeout_ms expires.",
@@ -708,6 +762,48 @@ export function createToolExecutor(options: ToolRegistryOptions) {
             pane_id,
             text: command,
             keys: ["Enter"],
+          });
+          return okResult(result);
+        }
+
+        case "herdr_pane_send_text": {
+          const pane_id = requireNonEmptyString(args, "pane_id");
+          const text = requireNonEmptyString(args, "text");
+          const submit = optionalBoolean(args, "submit") ?? false;
+          const rawDelay = args.submit_delay_ms;
+          if (!submit && rawDelay !== undefined && rawDelay !== null) {
+            throw new Error("'submit_delay_ms' requires submit=true");
+          }
+          let submitDelayMs = 150;
+          if (rawDelay !== undefined && rawDelay !== null) {
+            if (typeof rawDelay !== "number" || !Number.isInteger(rawDelay) || rawDelay < 0 || rawDelay > 5000) {
+              throw new Error("Parameter 'submit_delay_ms' must be an integer between 0 and 5000");
+            }
+            submitDelayMs = rawDelay;
+          }
+          const result = await client.request("pane.send_text", { pane_id, text });
+          if (!submit) {
+            return okResult(result);
+          }
+          if (submitDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, submitDelayMs));
+          }
+          await client.request("pane.send_keys", { pane_id, keys: ["Enter"] });
+          return okResult({ ...result, submitted: true, submit_delay_ms: submitDelayMs });
+        }
+
+        case "herdr_pane_send_keys": {
+          const pane_id = requireNonEmptyString(args, "pane_id");
+          if (
+            !Array.isArray(args.keys) ||
+            args.keys.length === 0 ||
+            !args.keys.every((k) => typeof k === "string" && k.length > 0)
+          ) {
+            throw new Error("Parameter 'keys' must be a non-empty array of strings");
+          }
+          const result = await client.request("pane.send_keys", {
+            pane_id,
+            keys: args.keys,
           });
           return okResult(result);
         }
