@@ -219,7 +219,12 @@ describe("MCP Streamable HTTP server", () => {
         body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
       });
       const listBody = (await listRes.json()) as {
-        result: { tools: Array<{ name: string }> };
+        result: {
+          tools: Array<{
+            name: string;
+            annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
+          }>;
+        };
       };
       const names = new Set(listBody.result.tools.map((t) => t.name));
       assert.equal(names.size, 18);
@@ -229,6 +234,15 @@ describe("MCP Streamable HTTP server", () => {
       assert.ok(!names.has("herdr_server_stop"));
       assert.ok(!names.has("herdr_pane_close"));
       assert.ok(!names.has("herdr_workspace_close"));
+      for (const tool of listBody.result.tools) {
+        assert.equal(
+          tool.annotations?.destructiveHint,
+          false,
+          `${tool.name} should declare destructiveHint: false`,
+        );
+      }
+      const pingTool = listBody.result.tools.find((t) => t.name === "herdr_ping");
+      assert.equal(pingTool?.annotations?.readOnlyHint, true);
 
       // 6. herdr_pane_split forces focus=false by default
       const splitRes = await fetch(running.url, {

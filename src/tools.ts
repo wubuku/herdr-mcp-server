@@ -1,10 +1,31 @@
 import { HerdrApiError, HerdrTransportError, type HerdrClient } from "./herdr-client.ts";
 
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
 }
+
+const READ_ONLY_ANNOTATIONS: McpToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+const CONTROL_ANNOTATIONS: McpToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  openWorldHint: false,
+};
 
 export interface McpToolCallResult {
   content: Array<{ type: "text"; text: string }>;
@@ -33,6 +54,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       properties: {},
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "herdr_workspace_list",
@@ -43,6 +65,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       properties: {},
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "herdr_tab_list",
@@ -57,6 +80,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       },
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "herdr_pane_list",
@@ -72,6 +96,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       },
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "herdr_pane_get",
@@ -87,6 +112,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["pane_id"],
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "herdr_pane_layout",
@@ -103,6 +129,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["pane_id"],
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "herdr_pane_read",
@@ -134,6 +161,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["pane_id"],
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "herdr_pane_split",
@@ -174,6 +202,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["target_pane_id", "direction"],
       additionalProperties: false,
     },
+    annotations: CONTROL_ANNOTATIONS,
   },
   {
     name: "herdr_pane_run",
@@ -194,6 +223,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["pane_id", "command"],
       additionalProperties: false,
     },
+    annotations: CONTROL_ANNOTATIONS,
   },
   {
     name: "herdr_pane_wait_output",
@@ -234,6 +264,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["pane_id", "pattern"],
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "herdr_agent_list",
@@ -244,6 +275,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       properties: {},
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "herdr_agent_get",
@@ -259,6 +291,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["target"],
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "herdr_agent_start",
@@ -298,6 +331,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["name", "kind", "pane_id"],
       additionalProperties: false,
     },
+    annotations: CONTROL_ANNOTATIONS,
   },
   {
     name: "herdr_agent_prompt",
@@ -335,6 +369,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["target", "text"],
       additionalProperties: false,
     },
+    annotations: CONTROL_ANNOTATIONS,
   },
   {
     name: "herdr_agent_wait",
@@ -364,6 +399,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["target"],
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "herdr_agent_read",
@@ -395,6 +431,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["target"],
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: "herdr_agent_send_keys",
@@ -417,6 +454,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["target", "keys"],
       additionalProperties: false,
     },
+    annotations: CONTROL_ANNOTATIONS,
   },
   {
     name: "herdr_agent_rename",
@@ -436,6 +474,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
       required: ["target"],
       additionalProperties: false,
     },
+    annotations: CONTROL_ANNOTATIONS,
   },
 ];
 
