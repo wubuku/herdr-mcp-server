@@ -1,4 +1,4 @@
-import { HerdrApiError, HerdrClient, HerdrTransportError } from "./herdr-client.ts";
+import { HerdrApiError, HerdrTransportError, type HerdrClient } from "./herdr-client.ts";
 
 export interface McpToolDefinition {
   name: string;
