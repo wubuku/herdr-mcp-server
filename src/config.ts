@@ -8,12 +8,18 @@ export interface ServerConfig {
   socketPath: string;
   requestTimeoutMs: number;
   maxWaitMs: number;
+  allowUnownedClose: boolean;
+  allowRemoteOrigin: boolean;
+  enableEvents: boolean;
+  eventBufferSize: number;
 }
 
 const DEFAULT_HOST = "127.0.0.1";
 const DEFAULT_PORT = 8787;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_WAIT_MS = 120_000;
+const DEFAULT_EVENT_BUFFER_SIZE = 500;
+const SESSION_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 export function resolveHerdrConfigDir(env: NodeJS.ProcessEnv = process.env): string {
   const xdg = env.XDG_CONFIG_HOME?.trim();
@@ -23,19 +29,29 @@ export function resolveHerdrConfigDir(env: NodeJS.ProcessEnv = process.env): str
   return path.join(os.homedir(), ".config", "herdr");
 }
 
+export function resolveHerdrSocketPathForSession(
+  session: string | undefined | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const configDir = resolveHerdrConfigDir(env);
+  const trimmed = session?.trim();
+  if (!trimmed || trimmed === "default") {
+    return path.join(configDir, "herdr.sock");
+  }
+  if (trimmed === "." || trimmed === ".." || !SESSION_NAME_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid Herdr session name '${trimmed}': expected 1..64 ASCII letters, numbers, '.', '_', or '-'`,
+    );
+  }
+  return path.join(configDir, "sessions", trimmed, "herdr.sock");
+}
+
 export function resolveHerdrSocketPath(env: NodeJS.ProcessEnv = process.env): string {
   const explicitPath = env.HERDR_SOCKET_PATH?.trim();
   if (explicitPath) {
     return explicitPath;
   }
-
-  const configDir = resolveHerdrConfigDir(env);
-  const session = env.HERDR_SESSION?.trim();
-  if (session && session !== "default") {
-    return path.join(configDir, "sessions", session, "herdr.sock");
-  }
-
-  return path.join(configDir, "herdr.sock");
+  return resolveHerdrSocketPathForSession(env.HERDR_SESSION, env);
 }
 
 function parsePositiveInt(
@@ -53,6 +69,20 @@ function parsePositiveInt(
   return value;
 }
 
+function parseBooleanFlag(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined || raw.trim() === "") {
+    return fallback;
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "1" || normalized === "true" || normalized === "yes") {
+    return true;
+  }
+  if (normalized === "0" || normalized === "false" || normalized === "no") {
+    return false;
+  }
+  return fallback;
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const host = env.HERDR_MCP_HOST?.trim() || DEFAULT_HOST;
   const port = parsePositiveInt(env.HERDR_MCP_PORT, DEFAULT_PORT, "HERDR_MCP_PORT");
@@ -68,6 +98,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     DEFAULT_MAX_WAIT_MS,
     "HERDR_MCP_MAX_WAIT_MS",
   );
+  const allowUnownedClose = parseBooleanFlag(env.HERDR_MCP_ALLOW_UNOWNED_CLOSE, false);
+  const allowRemoteOrigin = parseBooleanFlag(env.HERDR_MCP_ALLOW_REMOTE_ORIGIN, false);
+  const enableEvents = parseBooleanFlag(env.HERDR_MCP_ENABLE_EVENTS, true);
+  const eventBufferSize = parsePositiveInt(
+    env.HERDR_MCP_EVENT_BUFFER_SIZE,
+    DEFAULT_EVENT_BUFFER_SIZE,
+    "HERDR_MCP_EVENT_BUFFER_SIZE",
+  );
 
   return {
     host,
@@ -76,5 +114,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     socketPath,
     requestTimeoutMs,
     maxWaitMs,
+    allowUnownedClose,
+    allowRemoteOrigin,
+    enableEvents,
+    eventBufferSize,
   };
 }

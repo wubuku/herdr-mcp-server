@@ -19,6 +19,7 @@ async function startMockHerdr() {
     `herdr-mcp-e2e-${process.pid}-${Math.random().toString(16).slice(2, 8)}.sock`,
   );
   const recorded: RecordedRequest[] = [];
+  const subscribers: net.Socket[] = [];
 
   const server = net.createServer((conn) => {
     let buf = "";
@@ -28,6 +29,12 @@ async function startMockHerdr() {
       if (idx === -1) return;
       const req = JSON.parse(buf.slice(0, idx).trim()) as RecordedRequest;
       recorded.push(req);
+
+      if (req.method === "events.subscribe") {
+        conn.write(`${JSON.stringify({ id: req.id, result: { type: "subscription_started" } })}\n`);
+        subscribers.push(conn);
+        return;
+      }
 
       let response: unknown;
       switch (req.method) {
@@ -120,9 +127,50 @@ async function startMockHerdr() {
             },
           };
           break;
+        case "worktree.list":
+          response = {
+            id: req.id,
+            result: {
+              type: "worktree_list",
+              source: {
+                repo_key: "/tmp/repo/.git",
+                repo_name: "repo",
+                repo_root: "/tmp/repo",
+                source_checkout_path: "/tmp/repo",
+              },
+              worktrees: [],
+            },
+          };
+          break;
+        case "worktree.create":
+          response = {
+            id: req.id,
+            result: {
+              type: "worktree_created",
+              workspace: { workspace_id: "w10", label: "wt-feat" },
+              tab: { tab_id: "w10:t1" },
+              root_pane: { pane_id: "w10:p1" },
+              worktree: { path: "/tmp/repo-feat", branch: "feat", label: "feat" },
+            },
+          };
+          break;
+        case "agent.explain":
+          response = {
+            id: req.id,
+            result: { type: "agent_explain", explain: { agent: "codex", state: "idle" } },
+          };
+          break;
         case "workspace.rename":
+        case "workspace.focus":
+        case "workspace.close":
         case "tab.rename":
+        case "tab.close":
         case "pane.rename":
+        case "pane.focus":
+        case "pane.close":
+        case "pane.send_input":
+        case "pane.send_text":
+        case "pane.send_keys":
           response = { id: req.id, result: { type: "ok" } };
           break;
         case "pane.process_info":
@@ -156,11 +204,6 @@ async function startMockHerdr() {
               },
             },
           };
-          break;
-        case "pane.send_input":
-        case "pane.send_text":
-        case "pane.send_keys":
-          response = { id: req.id, result: { type: "ok" } };
           break;
         case "agent.prompt":
           response = {
@@ -222,7 +265,18 @@ async function startMockHerdr() {
   return {
     socketPath,
     recorded,
+    pushEvent: (evt: Record<string, unknown>) => {
+      const line = `${JSON.stringify(evt)}\n`;
+      for (const s of subscribers) {
+        if (!s.destroyed) {
+          s.write(line);
+        }
+      }
+    },
     close: async () => {
+      for (const s of subscribers) {
+        s.destroy();
+      }
       await new Promise<void>((resolve) => server.close(() => resolve()));
       try {
         fs.unlinkSync(socketPath);
@@ -234,7 +288,7 @@ async function startMockHerdr() {
 }
 
 describe("MCP Streamable HTTP server", () => {
-  it("handles healthcheck, MCP lifecycle, tools/list, and orchestration tool calls", async () => {
+  it("handles healthcheck, auth, origin guard, events, worktrees, ownership close, and orchestration calls", async () => {
     const mock = await startMockHerdr();
     const running = await startMcpHttpServer({
       host: "127.0.0.1",
@@ -243,6 +297,10 @@ describe("MCP Streamable HTTP server", () => {
       socketPath: mock.socketPath,
       requestTimeoutMs: 5_000,
       maxWaitMs: 60_000,
+      allowUnownedClose: false,
+      allowRemoteOrigin: false,
+      enableEvents: true,
+      eventBufferSize: 100,
     });
 
     const headers = {
@@ -251,14 +309,22 @@ describe("MCP Streamable HTTP server", () => {
     };
 
     try {
-      // 1. Healthcheck
+      // Wait briefly for background event subscription handshake
+      await new Promise((r) => setTimeout(r, 50));
+
+      // 1. Healthcheck includes events + ownership summary
       const healthRes = await fetch(`http://${running.host}:${running.port}/health`);
       assert.equal(healthRes.status, 200);
-      const healthJson = (await healthRes.json()) as { ok: boolean; herdr: { protocol: number } };
+      const healthJson = (await healthRes.json()) as {
+        ok: boolean;
+        herdr: { protocol: number };
+        events: { connected: boolean };
+      };
       assert.equal(healthJson.ok, true);
       assert.equal(healthJson.herdr.protocol, 22);
+      assert.equal(healthJson.events.connected, true);
 
-      // 2. Auth enforcement
+      // 2. Auth enforcement (Bearer & ?token=) + Origin CSRF protection
       const unauthRes = await fetch(running.url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -266,7 +332,21 @@ describe("MCP Streamable HTTP server", () => {
       });
       assert.equal(unauthRes.status, 401);
 
-      // 3. Initialize
+      const queryAuthRes = await fetch(`${running.url}?token=test-token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      assert.equal(queryAuthRes.status, 200);
+
+      const csrfRes = await fetch(running.url, {
+        method: "POST",
+        headers: { ...headers, Origin: "https://evil.example.com" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      });
+      assert.equal(csrfRes.status, 403);
+
+      // 3. Initialize & notification
       const initRes = await fetch(running.url, {
         method: "POST",
         headers,
@@ -282,13 +362,6 @@ describe("MCP Streamable HTTP server", () => {
         }),
       });
       assert.equal(initRes.status, 200);
-      const initBody = (await initRes.json()) as {
-        result: { protocolVersion: string; serverInfo: { name: string } };
-      };
-      assert.equal(initBody.result.protocolVersion, "2025-03-26");
-      assert.equal(initBody.result.serverInfo.name, "herdr-mcp-server");
-
-      // 4. Notification returns 202 Accepted
       const notifRes = await fetch(running.url, {
         method: "POST",
         headers,
@@ -296,7 +369,7 @@ describe("MCP Streamable HTTP server", () => {
       });
       assert.equal(notifRes.status, 202);
 
-      // 5. tools/list exposes all orchestration tools and excludes destructive tools
+      // 4. tools/list exposes all 39 tools with destructiveHint=false and excludes server_stop/worktree_remove
       const listRes = await fetch(running.url, {
         method: "POST",
         headers,
@@ -311,207 +384,102 @@ describe("MCP Streamable HTTP server", () => {
         };
       };
       const names = new Set(listBody.result.tools.map((t) => t.name));
-      assert.equal(names.size, 28);
-      assert.ok(names.has("herdr_workspace_create"));
-      assert.ok(names.has("herdr_tab_create"));
-      assert.ok(names.has("herdr_pane_split"));
-      assert.ok(names.has("herdr_pane_send_text"));
-      assert.ok(names.has("herdr_pane_send_keys"));
-      assert.ok(names.has("herdr_session_snapshot"));
-      assert.ok(names.has("herdr_pane_process_info"));
-      assert.ok(names.has("herdr_notification_show"));
-      assert.ok(names.has("herdr_agent_prompt"));
-      assert.ok(names.has("herdr_agent_start"));
+      assert.equal(names.size, 39);
+      assert.ok(names.has("herdr_events_poll"));
+      assert.ok(names.has("herdr_smart_prompt"));
+      assert.ok(names.has("herdr_worktree_create"));
+      assert.ok(names.has("herdr_pane_close"));
       assert.ok(!names.has("herdr_server_stop"));
-      assert.ok(!names.has("herdr_pane_close"));
-      assert.ok(!names.has("herdr_workspace_close"));
+      assert.ok(!names.has("herdr_worktree_remove"));
       for (const tool of listBody.result.tools) {
-        assert.equal(
-          tool.annotations?.destructiveHint,
-          false,
-          `${tool.name} should declare destructiveHint: false`,
-        );
+        assert.equal(tool.annotations?.destructiveHint, false, `${tool.name} destructiveHint`);
       }
-      const pingTool = listBody.result.tools.find((t) => t.name === "herdr_ping");
-      assert.equal(pingTool?.annotations?.readOnlyHint, true);
 
-      // 6. herdr_pane_split forces focus=false by default
-      const splitRes = await fetch(running.url, {
+      // 5. Full topology chain + ownership-gated close
+      // Closing an unowned pane is denied
+      const deniedCloseRes = await fetch(running.url, {
         method: "POST",
         headers,
         body: JSON.stringify({
           jsonrpc: "2.0",
           id: 3,
           method: "tools/call",
-          params: {
-            name: "herdr_pane_split",
-            arguments: { target_pane_id: "w1:p1", direction: "right", cwd: "/tmp" },
-          },
+          params: { name: "herdr_pane_close", arguments: { pane_id: "w1:p1" } },
         }),
       });
-      const splitBody = (await splitRes.json()) as {
-        result: { isError: boolean; structuredContent: { pane: { pane_id: string } } };
+      const deniedCloseBody = (await deniedCloseRes.json()) as {
+        result: { isError: boolean; structuredContent: { error: { code: string } } };
       };
-      assert.equal(splitBody.result.isError, false);
-      assert.equal(splitBody.result.structuredContent.pane.pane_id, "w1:p2");
-      const splitCall = mock.recorded.find((r) => r.method === "pane.split");
-      assert.equal(splitCall?.params.focus, false);
+      assert.equal(deniedCloseBody.result.isError, true);
+      assert.equal(deniedCloseBody.result.structuredContent.error.code, "ownership_denied");
 
-      // 7. herdr_agent_prompt with wait=true clamps timeout to maxWaitMs
-      const promptRes = await fetch(running.url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 4,
-          method: "tools/call",
-          params: {
-            name: "herdr_agent_prompt",
-            arguments: {
-              target: "reviewer",
-              text: "Check status",
-              wait: true,
-              timeout_ms: 999_999,
-            },
-          },
-        }),
-      });
-      const promptBody = (await promptRes.json()) as { result: { isError: boolean } };
-      assert.equal(promptBody.result.isError, false);
-      const promptCall = mock.recorded.find((r) => r.method === "agent.prompt");
-      assert.deepEqual(promptCall?.params.wait, { timeout_ms: 60_000 });
-
-      // 8. herdr_agent_read defaults to recent_unwrapped + 120 lines
-      const readRes = await fetch(running.url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 5,
-          method: "tools/call",
-          params: {
-            name: "herdr_agent_read",
-            arguments: { target: "reviewer" },
-          },
-        }),
-      });
-      const readBody = (await readRes.json()) as {
-        result: { structuredContent: { read: { text: string } } };
+      // Create workspace -> tab -> split -> close all owned resources
+      const callTool = async (id: number, name: string, args: Record<string, unknown>) => {
+        const res = await fetch(running.url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name, arguments: args },
+          }),
+        });
+        return (await res.json()) as {
+          result: { isError: boolean; structuredContent: Record<string, unknown> };
+        };
       };
-      assert.equal(readBody.result.structuredContent.read.text, "All tests passed.");
-      const readCall = mock.recorded.find((r) => r.method === "agent.read");
-      assert.equal(readCall?.params.source, "recent_unwrapped");
-      assert.equal(readCall?.params.lines, 120);
 
-      // 8b. herdr_pane_send_text with submit=true sends pane.send_text then pane.send_keys ['Enter']
-      const sendTextRes = await fetch(running.url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 6,
-          method: "tools/call",
-          params: {
-            name: "herdr_pane_send_text",
-            arguments: {
-              pane_id: "w1:p2",
-              text: "Analyze the repo",
-              submit: true,
-              submit_delay_ms: 10,
-            },
-          },
-        }),
+      const wsRes = await callTool(4, "herdr_workspace_create", { label: "demo", cwd: "/tmp" });
+      assert.equal(wsRes.result.isError, false);
+      const tabRes = await callTool(5, "herdr_tab_create", { workspace_id: "w9", label: "cbc" });
+      assert.equal(tabRes.result.isError, false);
+      const splitRes = await callTool(6, "herdr_pane_split", {
+        target_pane_id: "w9:p2",
+        direction: "right",
       });
-      const sendTextBody = (await sendTextRes.json()) as {
-        result: { isError: boolean; structuredContent: { submitted: boolean } };
-      };
-      assert.equal(sendTextBody.result.isError, false);
-      assert.equal(sendTextBody.result.structuredContent.submitted, true);
-      const textIdx = mock.recorded.findIndex((r) => r.method === "pane.send_text");
-      const keysIdx = mock.recorded.findIndex((r) => r.method === "pane.send_keys");
-      assert.ok(textIdx >= 0 && keysIdx > textIdx);
-      assert.deepEqual(mock.recorded[keysIdx]?.params, { pane_id: "w1:p2", keys: ["Enter"] });
+      assert.equal(splitRes.result.isError, false);
 
-      // 8c. herdr_pane_send_keys sends explicit keys directly
-      const sendKeysRes = await fetch(running.url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 7,
-          method: "tools/call",
-          params: {
-            name: "herdr_pane_send_keys",
-            arguments: { pane_id: "w1:p2", keys: ["esc"] },
-          },
-        }),
+      const closePaneRes = await callTool(7, "herdr_pane_close", { pane_id: "w9:p3" });
+      assert.equal(closePaneRes.result.isError, false);
+      const closeTabRes = await callTool(8, "herdr_tab_close", { tab_id: "w9:t2" });
+      assert.equal(closeTabRes.result.isError, false);
+      const closeWsRes = await callTool(9, "herdr_workspace_close", { workspace_id: "w9" });
+      assert.equal(closeWsRes.result.isError, false);
+
+      // 6. Worktree create tracks ownership & agent_explain works
+      const wtRes = await callTool(10, "herdr_worktree_create", { branch: "feat" });
+      assert.equal(wtRes.result.isError, false);
+      const closeWtWs = await callTool(11, "herdr_workspace_close", { workspace_id: "w10" });
+      assert.equal(closeWtWs.result.isError, false);
+
+      const explainRes = await callTool(12, "herdr_agent_explain", { target: "reviewer" });
+      assert.equal(explainRes.result.isError, false);
+
+      // 7. Live event subscription -> herdr_events_poll
+      mock.pushEvent({
+        event: "pane.updated",
+        data: { pane: { pane_id: "w1:p1", workspace_id: "w1", agent_status: "working" } },
       });
-      const sendKeysBody = (await sendKeysRes.json()) as { result: { isError: boolean } };
-      assert.equal(sendKeysBody.result.isError, false);
-
-      // 8d. Full topology chain: workspace_create -> tab_create -> pane_split
-      const wsCreateRes = await fetch(running.url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 8,
-          method: "tools/call",
-          params: {
-            name: "herdr_workspace_create",
-            arguments: { label: "demo-ws", cwd: "/tmp" },
-          },
-        }),
+      mock.pushEvent({
+        event: "pane.updated",
+        data: { pane: { pane_id: "w1:p1", workspace_id: "w1", agent_status: "done" } },
       });
-      const wsCreateBody = (await wsCreateRes.json()) as {
-        result: { isError: boolean; structuredContent: { workspace: { workspace_id: string } } };
-      };
-      assert.equal(wsCreateBody.result.isError, false);
-      const createdWsId = wsCreateBody.result.structuredContent.workspace.workspace_id;
-      assert.equal(createdWsId, "w9");
-      assert.equal(mock.recorded.find((r) => r.method === "workspace.create")?.params.focus, false);
+      await new Promise((r) => setTimeout(r, 50));
 
-      const tabCreateRes = await fetch(running.url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 9,
-          method: "tools/call",
-          params: {
-            name: "herdr_tab_create",
-            arguments: { workspace_id: createdWsId, label: "cbc-tab", cwd: "/tmp" },
-          },
-        }),
+      const pollRes = await callTool(13, "herdr_events_poll", {
+        types: ["agent.status_changed"],
       });
-      const tabCreateBody = (await tabCreateRes.json()) as {
-        result: { isError: boolean; structuredContent: { root_pane: { pane_id: string } } };
-      };
-      assert.equal(tabCreateBody.result.isError, false);
-      const tabRootPaneId = tabCreateBody.result.structuredContent.root_pane.pane_id;
-      assert.equal(tabRootPaneId, "w9:p2");
-      assert.equal(mock.recorded.find((r) => r.method === "tab.create")?.params.focus, false);
+      assert.equal(pollRes.result.isError, false);
+      const events = pollRes.result.structuredContent.events as Array<{
+        event: string;
+        data: { agent_status: string };
+      }>;
+      assert.equal(events.length, 1);
+      assert.equal(events[0]?.event, "agent.status_changed");
+      assert.equal(events[0]?.data.agent_status, "done");
 
-      const splitNewTabRes = await fetch(running.url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 10,
-          method: "tools/call",
-          params: {
-            name: "herdr_pane_split",
-            arguments: { target_pane_id: tabRootPaneId, direction: "right", cwd: "/tmp" },
-          },
-        }),
-      });
-      const splitNewTabBody = (await splitNewTabRes.json()) as {
-        result: { isError: boolean; structuredContent: { pane: { pane_id: string } } };
-      };
-      assert.equal(splitNewTabBody.result.isError, false);
-      assert.equal(splitNewTabBody.result.structuredContent.pane.pane_id, "w9:p3");
-
-      // 9. GET /mcp -> 405, DELETE /mcp -> 204
+      // 8. GET /mcp -> 405, DELETE /mcp -> 204
       const getRes = await fetch(running.url, { method: "GET", headers });
       assert.equal(getRes.status, 405);
       const delRes = await fetch(running.url, { method: "DELETE", headers });

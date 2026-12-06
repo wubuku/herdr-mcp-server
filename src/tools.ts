@@ -1,4 +1,6 @@
+import { type HerdrEventBuffer } from "./event-buffer.ts";
 import { HerdrApiError, HerdrTransportError, type HerdrClient } from "./herdr-client.ts";
+import { OwnershipRegistry } from "./ownership.ts";
 
 export interface McpToolAnnotations {
   readOnlyHint?: boolean;
@@ -36,6 +38,8 @@ export interface McpToolCallResult {
 export interface ToolRegistryOptions {
   client: HerdrClient;
   maxWaitMs: number;
+  ownership?: OwnershipRegistry;
+  eventBuffer?: HerdrEventBuffer;
 }
 
 const VALID_READ_SOURCES = new Set(["visible", "recent", "recent_unwrapped", "detection"]);
@@ -43,6 +47,7 @@ const VALID_READ_FORMATS = new Set(["text", "ansi"]);
 const VALID_AGENT_STATUSES = new Set(["idle", "working", "blocked", "done", "unknown"]);
 const VALID_SPLIT_DIRECTIONS = new Set(["right", "down"]);
 const VALID_AGENT_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const DEFAULT_SHORT_WAIT_MS = 3_500;
 
 export const HERDR_TOOLS: McpToolDefinition[] = [
   {
@@ -63,6 +68,43 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: "object",
       properties: {},
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "herdr_events_poll",
+    description:
+      "Poll recent Herdr lifecycle and synthesized agent.status_changed events from the server's background events.subscribe ring buffer without blocking. Pass since_seq from the previous call to read only new events.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        since_seq: {
+          type: "integer",
+          minimum: 0,
+          description: "Return only events with seq > since_seq. Defaults to 0.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          description: "Maximum number of events to return (default 50, max 200).",
+        },
+        types: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional event type filter (e.g. ['agent.status_changed', 'pane.exited', 'pane.agent_detected']).",
+        },
+        pane_id: {
+          type: "string",
+          description: "Optional pane ID filter.",
+        },
+        workspace_id: {
+          type: "string",
+          description: "Optional workspace ID filter.",
+        },
+      },
       additionalProperties: false,
     },
     annotations: READ_ONLY_ANNOTATIONS,
@@ -158,6 +200,151 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
     annotations: CONTROL_ANNOTATIONS,
   },
   {
+    name: "herdr_workspace_focus",
+    description:
+      "Focus a workspace in the foreground Herdr UI (useful when directing the user to a workspace needing attention).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace_id: {
+          type: "string",
+          description: "Explicit workspace ID (e.g. w1).",
+        },
+      },
+      required: ["workspace_id"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_workspace_close",
+    description:
+      "Close a Herdr workspace. By default strictly ownership-gated to only close workspaces created by this MCP server process (protects user workspaces).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace_id: {
+          type: "string",
+          description: "Explicit workspace ID previously created by this MCP server.",
+        },
+        close_group: {
+          type: "boolean",
+          description: "Optional close_group flag for worktree workspace groups. Defaults to false.",
+        },
+      },
+      required: ["workspace_id"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_worktree_list",
+    description: "List git worktrees associated with a workspace or repository path.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace_id: {
+          type: "string",
+          description: "Optional workspace ID to resolve the git repository.",
+        },
+        cwd: {
+          type: "string",
+          description: "Optional repository path.",
+        },
+        trust_repository: {
+          type: "boolean",
+          description: "Optional explicit Git repository trust flag. Defaults to false.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "herdr_worktree_create",
+    description:
+      "Create a new git worktree and open a linked Herdr workspace for isolated parallel agent work. Defaults focus=false.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace_id: {
+          type: "string",
+          description: "Optional source workspace ID.",
+        },
+        cwd: {
+          type: "string",
+          description: "Optional repository checkout path.",
+        },
+        branch: {
+          type: "string",
+          description: "Optional branch name to create.",
+        },
+        base: {
+          type: "string",
+          description: "Optional base branch/ref.",
+        },
+        path: {
+          type: "string",
+          description: "Optional target filesystem path for the new worktree.",
+        },
+        label: {
+          type: "string",
+          description: "Optional workspace label.",
+        },
+        focus: {
+          type: "boolean",
+          description: "Whether to focus the new workspace. Defaults to false.",
+        },
+        trust_repository: {
+          type: "boolean",
+          description: "Optional explicit Git repository trust flag. Defaults to false.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_worktree_open",
+    description:
+      "Open an existing git worktree as a Herdr workspace. Defaults focus=false.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace_id: {
+          type: "string",
+          description: "Optional source workspace ID.",
+        },
+        cwd: {
+          type: "string",
+          description: "Optional repository path.",
+        },
+        path: {
+          type: "string",
+          description: "Optional worktree path to open.",
+        },
+        branch: {
+          type: "string",
+          description: "Optional worktree branch name to open.",
+        },
+        label: {
+          type: "string",
+          description: "Optional workspace label.",
+        },
+        focus: {
+          type: "boolean",
+          description: "Whether to focus the opened workspace. Defaults to false.",
+        },
+        trust_repository: {
+          type: "boolean",
+          description: "Optional explicit Git repository trust flag. Defaults to false.",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
     name: "herdr_tab_list",
     description: "List tabs across all workspaces or within a specific workspace.",
     inputSchema: {
@@ -222,6 +409,23 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
         },
       },
       required: ["tab_id", "label"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_tab_close",
+    description:
+      "Close a Herdr tab. By default strictly ownership-gated to only close tabs created by this MCP server process.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tab_id: {
+          type: "string",
+          description: "Explicit tab ID previously created by this MCP server.",
+        },
+      },
+      required: ["tab_id"],
       additionalProperties: false,
     },
     annotations: CONTROL_ANNOTATIONS,
@@ -313,9 +517,43 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
     annotations: CONTROL_ANNOTATIONS,
   },
   {
+    name: "herdr_pane_focus",
+    description:
+      "Focus a specific pane in the foreground Herdr UI (useful when an agent is blocked on approval and needs user attention).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pane_id: {
+          type: "string",
+          description: "Explicit pane ID (e.g. w1:p1).",
+        },
+      },
+      required: ["pane_id"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_pane_close",
+    description:
+      "Close a Herdr pane. By default strictly ownership-gated to only close panes created by this MCP server process.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pane_id: {
+          type: "string",
+          description: "Explicit pane ID previously created by this MCP server.",
+        },
+      },
+      required: ["pane_id"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
     name: "herdr_pane_read",
     description:
-      "Read terminal output from any pane. Defaults to source='recent_unwrapped' and format='text'.",
+      "Read terminal output from any pane. Defaults to source='recent_unwrapped' and format='text'. Supports optional since_revision (skip unchanged output) and tail_lines (return only last N lines).",
     inputSchema: {
       type: "object",
       properties: {
@@ -331,7 +569,17 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
         lines: {
           type: "integer",
           minimum: 1,
-          description: "Optional maximum number of lines to read.",
+          description: "Optional maximum number of lines to read from Herdr.",
+        },
+        tail_lines: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional post-read trim to return only the last N lines.",
+        },
+        since_revision: {
+          type: "integer",
+          minimum: 0,
+          description: "If provided and pane revision <= since_revision, returns { changed: false } without text.",
         },
         format: {
           type: "string",
@@ -463,7 +711,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
   {
     name: "herdr_pane_wait_output",
     description:
-      "Wait until a pane's output matches a literal substring or Rust regex pattern, or until timeout_ms expires.",
+      "Wait until a pane's output matches a literal substring or Rust regex pattern, or until timeout_ms expires (default 3500ms to fit 5s MCP client timeouts). When return_state_on_timeout=true (default), timeouts gracefully return latest pane output instead of failing.",
     inputSchema: {
       type: "object",
       properties: {
@@ -493,7 +741,11 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
         timeout_ms: {
           type: "integer",
           minimum: 1,
-          description: "Wait timeout in milliseconds (defaults to 30000, capped by server maxWaitMs).",
+          description: "Wait timeout in milliseconds (defaults to 3500, capped by server maxWaitMs).",
+        },
+        return_state_on_timeout: {
+          type: "boolean",
+          description: "If true (default), return { timed_out: true, read } on timeout instead of an error.",
         },
       },
       required: ["pane_id", "pattern"],
@@ -521,6 +773,23 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
         target: {
           type: "string",
           description: "Live agent name (e.g. 'reviewer') or pane ID (e.g. 'w1:p1').",
+        },
+      },
+      required: ["target"],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "herdr_agent_explain",
+    description:
+      "Diagnose how Herdr classifies a live agent's detection manifest, matched rule, and lifecycle state.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description: "Live agent name or pane ID.",
         },
       },
       required: ["target"],
@@ -569,9 +838,40 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
     annotations: CONTROL_ANNOTATIONS,
   },
   {
+    name: "herdr_smart_prompt",
+    description:
+      "Unified smart prompt sender for both named Herdr agents and manually launched TUI agents (like cbc/claude). Checks if the target is blocked first (returns screen tail without typing unless allow_blocked=true); uses agent.prompt for named agents and automatically falls back to pane.send_text + delayed Enter for unnamed TUI panes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        target: {
+          type: "string",
+          description: "Live agent name (e.g. 'reviewer') or pane ID (e.g. 'wF:p3').",
+        },
+        text: {
+          type: "string",
+          description: "Prompt text to deliver.",
+        },
+        submit_delay_ms: {
+          type: "integer",
+          minimum: 0,
+          maximum: 5000,
+          description: "Delay in ms before sending Enter when using pane_send_text fallback (default 150).",
+        },
+        allow_blocked: {
+          type: "boolean",
+          description: "If false (default), refuses to send when agent_status is 'blocked' and returns screen tail.",
+        },
+      },
+      required: ["target", "text"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
     name: "herdr_agent_prompt",
     description:
-      "Submit a prompt to a live Herdr agent. To avoid HTTP timeouts on long tasks, default wait=false (async submit); pass wait=true with timeout_ms (default 30000) for short turns, or follow up with herdr_agent_wait + herdr_agent_read.",
+      "Submit a prompt to a live named Herdr agent. To avoid HTTP timeouts on long tasks, default wait=false (async submit); pass wait=true with timeout_ms (default 3500) for short turns, or follow up with herdr_agent_wait + herdr_agent_read. For manually launched unnamed TUI agents, prefer herdr_smart_prompt.",
     inputSchema: {
       type: "object",
       properties: {
@@ -598,7 +898,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
         timeout_ms: {
           type: "integer",
           minimum: 1,
-          description: "Wait timeout in ms when wait=true (default 30000, capped by server maxWaitMs).",
+          description: "Wait timeout in ms when wait=true (default 3500, capped by server maxWaitMs).",
         },
       },
       required: ["target", "text"],
@@ -609,7 +909,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
   {
     name: "herdr_agent_wait",
     description:
-      "Wait for a live agent to reach a settled state (default: idle, done, or blocked) or specified statuses, bounded by timeout_ms.",
+      "Wait for a live agent to reach a settled state (default: idle, done, or blocked) or specified statuses, bounded by timeout_ms (default 3500ms to fit 5s MCP client timeouts). When return_state_on_timeout=true (default), returns current agent state and tail output instead of failing on timeout.",
     inputSchema: {
       type: "object",
       properties: {
@@ -628,7 +928,11 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
         timeout_ms: {
           type: "integer",
           minimum: 1,
-          description: "Wait timeout in ms (default 30000, capped by server maxWaitMs).",
+          description: "Wait timeout in ms (default 3500, capped by server maxWaitMs).",
+        },
+        return_state_on_timeout: {
+          type: "boolean",
+          description: "If true (default), return { timed_out: true, agent, tail_text } on timeout.",
         },
       },
       required: ["target"],
@@ -639,7 +943,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
   {
     name: "herdr_agent_read",
     description:
-      "Read recent output from a live agent's pane. Defaults to source='recent_unwrapped', lines=120, format='text'.",
+      "Read recent output from a live agent's pane. Defaults to source='recent_unwrapped', lines=120, format='text'. Supports optional since_revision and tail_lines.",
     inputSchema: {
       type: "object",
       properties: {
@@ -655,7 +959,17 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
         lines: {
           type: "integer",
           minimum: 1,
-          description: "Number of lines to read. Defaults to 120.",
+          description: "Number of lines to read from Herdr. Defaults to 120.",
+        },
+        tail_lines: {
+          type: "integer",
+          minimum: 1,
+          description: "Optional post-read trim to return only the last N lines.",
+        },
+        since_revision: {
+          type: "integer",
+          minimum: 0,
+          description: "If provided and revision <= since_revision, returns { changed: false } without text.",
         },
         format: {
           type: "string",
@@ -753,6 +1067,17 @@ function optionalPositiveInt(args: Record<string, unknown>, key: string): number
   return val;
 }
 
+function optionalNonNegativeInt(args: Record<string, unknown>, key: string): number | undefined {
+  const val = args[key];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (typeof val !== "number" || !Number.isInteger(val) || val < 0) {
+    throw new Error(`Parameter '${key}' must be a non-negative integer`);
+  }
+  return val;
+}
+
 function optionalBoolean(args: Record<string, unknown>, key: string): boolean | undefined {
   const val = args[key];
   if (val === undefined || val === null) {
@@ -764,7 +1089,10 @@ function optionalBoolean(args: Record<string, unknown>, key: string): boolean | 
   return val;
 }
 
-function optionalEnvMap(args: Record<string, unknown>, key = "env"): Record<string, string> | undefined {
+function optionalEnvMap(
+  args: Record<string, unknown>,
+  key = "env",
+): Record<string, string> | undefined {
   const raw = args[key];
   if (raw === undefined || raw === null) {
     return undefined;
@@ -827,9 +1155,52 @@ function parseUntilStatuses(raw: unknown): string[] | undefined {
   return statuses;
 }
 
-function clampWaitTimeout(raw: number | undefined, maxWaitMs: number): number {
-  const requested = raw ?? 30_000;
+function clampWaitTimeout(
+  raw: number | undefined,
+  maxWaitMs: number,
+  defaultMs = DEFAULT_SHORT_WAIT_MS,
+): number {
+  const requested = raw ?? defaultMs;
   return Math.min(Math.max(requested, 1), maxWaitMs);
+}
+
+function trimTailLines(text: string, tailLines: number): string {
+  const lines = text.split("\n");
+  if (lines.length <= tailLines) {
+    return text;
+  }
+  return lines.slice(-tailLines).join("\n");
+}
+
+function applyReadPostProcessing(
+  result: Record<string, unknown>,
+  sinceRevision: number | undefined,
+  tailLines: number | undefined,
+): Record<string, unknown> {
+  const read = result.read as Record<string, unknown> | undefined;
+  if (!read || typeof read !== "object") {
+    return result;
+  }
+  const revision = typeof read.revision === "number" ? read.revision : undefined;
+  if (sinceRevision !== undefined && revision !== undefined && revision <= sinceRevision) {
+    return {
+      type: result.type ?? "pane_read",
+      changed: false,
+      pane_id: read.pane_id,
+      revision,
+    };
+  }
+  if (tailLines !== undefined && typeof read.text === "string") {
+    return {
+      ...result,
+      changed: true,
+      read: {
+        ...read,
+        text: trimTailLines(read.text, tailLines),
+      },
+    };
+  }
+  return { ...result, changed: true };
 }
 
 function okResult(data: Record<string, unknown>): McpToolCallResult {
@@ -850,7 +1221,8 @@ function errorResult(code: string, message: string): McpToolCallResult {
 }
 
 export function createToolExecutor(options: ToolRegistryOptions) {
-  const { client, maxWaitMs } = options;
+  const { client, maxWaitMs, eventBuffer } = options;
+  const ownership = options.ownership ?? new OwnershipRegistry();
 
   return async function executeTool(
     name: string,
@@ -868,6 +1240,40 @@ export function createToolExecutor(options: ToolRegistryOptions) {
         case "herdr_session_snapshot": {
           const result = await client.request("session.snapshot", {});
           return okResult(result);
+        }
+
+        case "herdr_events_poll": {
+          if (!eventBuffer) {
+            return okResult({
+              events: [],
+              latest_seq: 0,
+              dropped_count: 0,
+              connected: false,
+              last_error: "Event buffer is only active for the default configured session",
+            });
+          }
+          const since_seq = optionalNonNegativeInt(args, "since_seq");
+          const limit = optionalPositiveInt(args, "limit");
+          let types: string[] | undefined;
+          if (args.types !== undefined && args.types !== null) {
+            if (
+              !Array.isArray(args.types) ||
+              !args.types.every((item) => typeof item === "string" && item.trim() !== "")
+            ) {
+              throw new Error("Parameter 'types' must be an array of non-empty strings");
+            }
+            types = args.types;
+          }
+          const pane_id = optionalString(args, "pane_id");
+          const workspace_id = optionalString(args, "workspace_id");
+          const polled = eventBuffer.poll({
+            since_seq,
+            limit,
+            types,
+            pane_id,
+            workspace_id,
+          });
+          return okResult(polled as unknown as Record<string, unknown>);
         }
 
         case "herdr_notification_show": {
@@ -914,6 +1320,7 @@ export function createToolExecutor(options: ToolRegistryOptions) {
             params.env = envMap;
           }
           const result = await client.request("workspace.create", params);
+          ownership.trackFromCreateResult(result);
           return okResult(result);
         }
 
@@ -921,6 +1328,76 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           const workspace_id = requireNonEmptyString(args, "workspace_id");
           const label = requireNonEmptyString(args, "label");
           const result = await client.request("workspace.rename", { workspace_id, label });
+          return okResult(result);
+        }
+
+        case "herdr_workspace_focus": {
+          const workspace_id = requireNonEmptyString(args, "workspace_id");
+          const result = await client.request("workspace.focus", { workspace_id });
+          return okResult(result);
+        }
+
+        case "herdr_workspace_close": {
+          const workspace_id = requireNonEmptyString(args, "workspace_id");
+          if (!ownership.canClose("workspace", workspace_id)) {
+            return errorResult(
+              "ownership_denied",
+              `Refusing to close workspace '${workspace_id}' because it was not created by this MCP server process (set HERDR_MCP_ALLOW_UNOWNED_CLOSE=1 to override)`,
+            );
+          }
+          const close_group = optionalBoolean(args, "close_group") ?? false;
+          const params: Record<string, unknown> = { workspace_id };
+          if (close_group) {
+            params.close_group = true;
+          }
+          const result = await client.request("workspace.close", params);
+          ownership.untrack("workspace", workspace_id);
+          return okResult(result);
+        }
+
+        case "herdr_worktree_list": {
+          const params: Record<string, unknown> = {};
+          const workspace_id = optionalString(args, "workspace_id");
+          if (workspace_id !== undefined) params.workspace_id = workspace_id;
+          const cwd = optionalString(args, "cwd");
+          if (cwd !== undefined) params.cwd = cwd;
+          const trust_repository = optionalBoolean(args, "trust_repository");
+          if (trust_repository) params.trust_repository = true;
+          const result = await client.request("worktree.list", params);
+          return okResult(result);
+        }
+
+        case "herdr_worktree_create": {
+          const params: Record<string, unknown> = {
+            focus: optionalBoolean(args, "focus") ?? false,
+          };
+          for (const key of ["workspace_id", "cwd", "branch", "base", "path", "label"] as const) {
+            const val = optionalString(args, key);
+            if (val !== undefined) params[key] = val;
+          }
+          if (optionalBoolean(args, "trust_repository")) {
+            params.trust_repository = true;
+          }
+          const result = await client.request("worktree.create", params);
+          ownership.trackFromCreateResult(result);
+          return okResult(result);
+        }
+
+        case "herdr_worktree_open": {
+          const params: Record<string, unknown> = {
+            focus: optionalBoolean(args, "focus") ?? false,
+          };
+          for (const key of ["workspace_id", "cwd", "path", "branch", "label"] as const) {
+            const val = optionalString(args, key);
+            if (val !== undefined) params[key] = val;
+          }
+          if (optionalBoolean(args, "trust_repository")) {
+            params.trust_repository = true;
+          }
+          const result = await client.request("worktree.open", params);
+          if (result.already_open !== true) {
+            ownership.trackFromCreateResult(result);
+          }
           return okResult(result);
         }
 
@@ -950,6 +1427,7 @@ export function createToolExecutor(options: ToolRegistryOptions) {
             params.env = envMap;
           }
           const result = await client.request("tab.create", params);
+          ownership.trackFromCreateResult(result);
           return okResult(result);
         }
 
@@ -957,6 +1435,19 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           const tab_id = requireNonEmptyString(args, "tab_id");
           const label = requireNonEmptyString(args, "label");
           const result = await client.request("tab.rename", { tab_id, label });
+          return okResult(result);
+        }
+
+        case "herdr_tab_close": {
+          const tab_id = requireNonEmptyString(args, "tab_id");
+          if (!ownership.canClose("tab", tab_id)) {
+            return errorResult(
+              "ownership_denied",
+              `Refusing to close tab '${tab_id}' because it was not created by this MCP server process (set HERDR_MCP_ALLOW_UNOWNED_CLOSE=1 to override)`,
+            );
+          }
+          const result = await client.request("tab.close", { tab_id });
+          ownership.untrack("tab", tab_id);
           return okResult(result);
         }
 
@@ -999,17 +1490,38 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           return okResult(result);
         }
 
+        case "herdr_pane_focus": {
+          const pane_id = requireNonEmptyString(args, "pane_id");
+          const result = await client.request("pane.focus", { pane_id });
+          return okResult(result);
+        }
+
+        case "herdr_pane_close": {
+          const pane_id = requireNonEmptyString(args, "pane_id");
+          if (!ownership.canClose("pane", pane_id)) {
+            return errorResult(
+              "ownership_denied",
+              `Refusing to close pane '${pane_id}' because it was not created by this MCP server process (set HERDR_MCP_ALLOW_UNOWNED_CLOSE=1 to override)`,
+            );
+          }
+          const result = await client.request("pane.close", { pane_id });
+          ownership.untrack("pane", pane_id);
+          return okResult(result);
+        }
+
         case "herdr_pane_read": {
           const pane_id = requireNonEmptyString(args, "pane_id");
           const source = parseReadSource(args.source);
           const lines = optionalPositiveInt(args, "lines");
+          const tailLines = optionalPositiveInt(args, "tail_lines");
+          const sinceRevision = optionalNonNegativeInt(args, "since_revision");
           const { format, strip_ansi } = parseReadFormat(args.format);
           const params: Record<string, unknown> = { pane_id, source, format, strip_ansi };
           if (lines !== undefined) {
             params.lines = lines;
           }
           const result = await client.request("pane.read", params);
-          return okResult(result);
+          return okResult(applyReadPostProcessing(result, sinceRevision, tailLines));
         }
 
         case "herdr_pane_split": {
@@ -1038,22 +1550,12 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           if (cwd !== undefined) {
             params.cwd = cwd;
           }
-          if (args.env !== undefined && args.env !== null) {
-            if (typeof args.env !== "object" || Array.isArray(args.env)) {
-              throw new Error("Parameter 'env' must be an object mapping strings to strings");
-            }
-            const envMap: Record<string, string> = {};
-            for (const [k, v] of Object.entries(args.env as Record<string, unknown>)) {
-              if (typeof v !== "string") {
-                throw new Error(`Environment variable '${k}' must have a string value`);
-              }
-              envMap[k] = v;
-            }
-            if (Object.keys(envMap).length > 0) {
-              params.env = envMap;
-            }
+          const envMap = optionalEnvMap(args);
+          if (envMap) {
+            params.env = envMap;
           }
           const result = await client.request("pane.split", params);
+          ownership.trackFromCreateResult(result);
           return okResult(result);
         }
 
@@ -1078,7 +1580,12 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           }
           let submitDelayMs = 150;
           if (rawDelay !== undefined && rawDelay !== null) {
-            if (typeof rawDelay !== "number" || !Number.isInteger(rawDelay) || rawDelay < 0 || rawDelay > 5000) {
+            if (
+              typeof rawDelay !== "number" ||
+              !Number.isInteger(rawDelay) ||
+              rawDelay < 0 ||
+              rawDelay > 5000
+            ) {
               throw new Error("Parameter 'submit_delay_ms' must be an integer between 0 and 5000");
             }
             submitDelayMs = rawDelay;
@@ -1120,6 +1627,7 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           const source = parseReadSource(args.source);
           const lines = optionalPositiveInt(args, "lines");
           const timeout_ms = clampWaitTimeout(optionalPositiveInt(args, "timeout_ms"), maxWaitMs);
+          const returnStateOnTimeout = optionalBoolean(args, "return_state_on_timeout") ?? true;
           const params: Record<string, unknown> = {
             pane_id,
             source,
@@ -1130,12 +1638,30 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           if (lines !== undefined) {
             params.lines = lines;
           }
-          const result = await client.request(
-            "pane.wait_for_output",
-            params,
-            timeout_ms + 5_000,
-          );
-          return okResult(result);
+          try {
+            const result = await client.request(
+              "pane.wait_for_output",
+              params,
+              timeout_ms + 5_000,
+            );
+            return okResult({ ...result, timed_out: false });
+          } catch (err) {
+            if (returnStateOnTimeout && err instanceof HerdrApiError && err.code === "timeout") {
+              const latest = await client.request("pane.read", {
+                pane_id,
+                source,
+                lines: lines ?? 40,
+                format: "text",
+                strip_ansi: true,
+              });
+              return okResult({
+                timed_out: true,
+                pane_id,
+                read: latest.read,
+              });
+            }
+            throw err;
+          }
         }
 
         case "herdr_agent_list": {
@@ -1146,6 +1672,12 @@ export function createToolExecutor(options: ToolRegistryOptions) {
         case "herdr_agent_get": {
           const target = requireNonEmptyString(args, "target");
           const result = await client.request("agent.get", { target });
+          return okResult(result);
+        }
+
+        case "herdr_agent_explain": {
+          const target = requireNonEmptyString(args, "target");
+          const result = await client.request("agent.explain", { target });
           return okResult(result);
         }
 
@@ -1184,6 +1716,101 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           return okResult(result as unknown as Record<string, unknown>);
         }
 
+        case "herdr_smart_prompt": {
+          const target = requireNonEmptyString(args, "target");
+          const text = requireNonEmptyString(args, "text");
+          const allowBlocked = optionalBoolean(args, "allow_blocked") ?? false;
+          const rawDelay = args.submit_delay_ms;
+          let submitDelayMs = 150;
+          if (rawDelay !== undefined && rawDelay !== null) {
+            if (
+              typeof rawDelay !== "number" ||
+              !Number.isInteger(rawDelay) ||
+              rawDelay < 0 ||
+              rawDelay > 5000
+            ) {
+              throw new Error("Parameter 'submit_delay_ms' must be an integer between 0 and 5000");
+            }
+            submitDelayMs = rawDelay;
+          }
+
+          let resolvedPaneId = target;
+          let agentName: string | undefined;
+          let agentStatus: string | undefined;
+
+          try {
+            const info = await client.request("agent.get", { target });
+            const agent = info.agent as Record<string, unknown> | undefined;
+            if (agent) {
+              if (typeof agent.pane_id === "string") resolvedPaneId = agent.pane_id;
+              if (typeof agent.name === "string" && agent.name.trim() !== "") {
+                agentName = agent.name;
+              }
+              if (typeof agent.agent_status === "string") agentStatus = agent.agent_status;
+            }
+          } catch {
+            const paneInfo = await client.request("pane.get", { pane_id: target });
+            const pane = paneInfo.pane as Record<string, unknown> | undefined;
+            if (pane) {
+              if (typeof pane.pane_id === "string") resolvedPaneId = pane.pane_id;
+              if (typeof pane.agent_status === "string") agentStatus = pane.agent_status;
+            }
+          }
+
+          if (agentStatus === "blocked" && !allowBlocked) {
+            const screen = await client.request("pane.read", {
+              pane_id: resolvedPaneId,
+              source: "visible",
+              lines: 30,
+              format: "text",
+              strip_ansi: true,
+            });
+            const read = screen.read as Record<string, unknown> | undefined;
+            return okResult({
+              sent: false,
+              blocked: true,
+              pane_id: resolvedPaneId,
+              agent_status: "blocked",
+              screen_tail: typeof read?.text === "string" ? trimTailLines(read.text, 25) : "",
+              hint: "Target is waiting at an approval/question prompt. Inspect screen_tail and respond with herdr_pane_send_keys or herdr_agent_send_keys, or pass allow_blocked=true.",
+            });
+          }
+
+          if (agentName) {
+            try {
+              const prompted = await client.request("agent.prompt", {
+                target: agentName,
+                text,
+              });
+              return okResult({
+                sent: true,
+                mode: "agent_prompt",
+                target: agentName,
+                pane_id: resolvedPaneId,
+                result: prompted,
+              });
+            } catch (err) {
+              if (!(err instanceof HerdrApiError) || err.code !== "agent_not_ready") {
+                throw err;
+              }
+              // Fall through to pane_send_text when agent.prompt rejects unnamed/non-ready occupant.
+            }
+          }
+
+          await client.request("pane.send_text", { pane_id: resolvedPaneId, text });
+          if (submitDelayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, submitDelayMs));
+          }
+          await client.request("pane.send_keys", { pane_id: resolvedPaneId, keys: ["Enter"] });
+          return okResult({
+            sent: true,
+            mode: "pane_send_text",
+            pane_id: resolvedPaneId,
+            submitted: true,
+            submit_delay_ms: submitDelayMs,
+          });
+        }
+
         case "herdr_agent_prompt": {
           const target = requireNonEmptyString(args, "target");
           const text = requireNonEmptyString(args, "text");
@@ -1215,18 +1842,49 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           const target = requireNonEmptyString(args, "target");
           const until = parseUntilStatuses(args.until);
           const timeout_ms = clampWaitTimeout(optionalPositiveInt(args, "timeout_ms"), maxWaitMs);
+          const returnStateOnTimeout = optionalBoolean(args, "return_state_on_timeout") ?? true;
           const params: Record<string, unknown> = { target, timeout_ms };
           if (until && until.length > 0) {
             params.until = until;
           }
-          const result = await client.request("agent.wait", params, timeout_ms + 5_000);
-          return okResult(result);
+          try {
+            const result = await client.request("agent.wait", params, timeout_ms + 5_000);
+            return okResult({ ...result, timed_out: false });
+          } catch (err) {
+            if (returnStateOnTimeout && err instanceof HerdrApiError && err.code === "timeout") {
+              const current = await client.request("agent.get", { target });
+              let tailText = "";
+              try {
+                const readRes = await client.request("agent.read", {
+                  target,
+                  source: "recent_unwrapped",
+                  lines: 30,
+                  format: "text",
+                  strip_ansi: true,
+                });
+                const read = readRes.read as Record<string, unknown> | undefined;
+                if (typeof read?.text === "string") {
+                  tailText = trimTailLines(read.text, 20);
+                }
+              } catch {
+                // Best-effort tail capture on timeout.
+              }
+              return okResult({
+                timed_out: true,
+                agent: current.agent,
+                tail_text: tailText,
+              });
+            }
+            throw err;
+          }
         }
 
         case "herdr_agent_read": {
           const target = requireNonEmptyString(args, "target");
           const source = parseReadSource(args.source);
           const lines = optionalPositiveInt(args, "lines") ?? 120;
+          const tailLines = optionalPositiveInt(args, "tail_lines");
+          const sinceRevision = optionalNonNegativeInt(args, "since_revision");
           const { format, strip_ansi } = parseReadFormat(args.format);
           const result = await client.request("agent.read", {
             target,
@@ -1235,7 +1893,7 @@ export function createToolExecutor(options: ToolRegistryOptions) {
             format,
             strip_ansi,
           });
-          return okResult(result);
+          return okResult(applyReadPostProcessing(result, sinceRevision, tailLines));
         }
 
         case "herdr_agent_send_keys": {

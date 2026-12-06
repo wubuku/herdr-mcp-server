@@ -2,15 +2,21 @@ import crypto from "node:crypto";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
-import type { ServerConfig } from "./config.ts";
+import {
+  resolveHerdrSocketPathForSession,
+  type ServerConfig,
+} from "./config.ts";
+import { HerdrEventBuffer } from "./event-buffer.ts";
 import { HerdrClient } from "./herdr-client.ts";
+import { OwnershipRegistry } from "./ownership.ts";
 import { createToolExecutor, HERDR_TOOLS } from "./tools.ts";
 
 const SERVER_NAME = "herdr-mcp-server";
-const SERVER_VERSION = "0.1.0";
+const SERVER_VERSION = "0.2.0";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -69,16 +75,85 @@ function constantTimeTokenMatch(expected: string, provided: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
-function isAuthorized(req: IncomingMessage, expectedToken: string | null): boolean {
+function isAuthorized(
+  req: IncomingMessage,
+  url: URL,
+  expectedToken: string | null,
+): boolean {
   if (!expectedToken) {
     return true;
   }
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    const provided = authHeader.slice("Bearer ".length).trim();
+    if (constantTimeTokenMatch(expectedToken, provided)) {
+      return true;
+    }
+  }
+  const queryToken = url.searchParams.get("token")?.trim();
+  if (queryToken && constantTimeTokenMatch(expectedToken, queryToken)) {
+    return true;
+  }
+  return false;
+}
+
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase();
+  if (LOOPBACK_HOSTS.has(normalized)) {
+    return true;
+  }
+  // Strip port from hostname:port or [::1]:port
+  if (normalized.startsWith("[")) {
+    const endBracket = normalized.indexOf("]");
+    if (endBracket !== -1) {
+      return LOOPBACK_HOSTS.has(normalized.slice(0, endBracket + 1));
+    }
     return false;
   }
-  const provided = authHeader.slice("Bearer ".length).trim();
-  return constantTimeTokenMatch(expectedToken, provided);
+  const colonIdx = normalized.lastIndexOf(":");
+  const hostname = colonIdx === -1 ? normalized : normalized.slice(0, colonIdx);
+  return LOOPBACK_HOSTS.has(hostname);
+}
+
+function checkLoopbackSecurity(
+  req: IncomingMessage,
+  config: ServerConfig,
+): { ok: true } | { ok: false; status: number; reason: string } {
+  if (config.allowRemoteOrigin || !isLoopbackHost(config.host)) {
+    return { ok: true };
+  }
+
+  const hostHeader = req.headers.host;
+  if (hostHeader && !isLoopbackHost(hostHeader)) {
+    return {
+      ok: false,
+      status: 403,
+      reason: `Forbidden Host header '${hostHeader}' on loopback server`,
+    };
+  }
+
+  const originHeader = req.headers.origin;
+  if (originHeader) {
+    let originHost: string;
+    try {
+      originHost = new URL(originHeader).hostname;
+    } catch {
+      return {
+        ok: false,
+        status: 403,
+        reason: `Forbidden malformed Origin header '${originHeader}'`,
+      };
+    }
+    if (!isLoopbackHost(originHost)) {
+      return {
+        ok: false,
+        status: 403,
+        reason: `Forbidden cross-origin request from '${originHeader}'`,
+      };
+    }
+  }
+
+  return { ok: true };
 }
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -116,24 +191,54 @@ function negotiateProtocolVersion(params: unknown): string {
 
 export interface RunningMcpServer {
   httpServer: http.Server;
+  eventBuffer: HerdrEventBuffer;
+  ownership: OwnershipRegistry;
   host: string;
   port: number;
   url: string;
   close: () => Promise<void>;
 }
 
-export function createMcpHttpServer(config: ServerConfig): http.Server {
-  const client = new HerdrClient({
+export interface CreatedMcpServer {
+  httpServer: http.Server;
+  eventBuffer: HerdrEventBuffer;
+  ownership: OwnershipRegistry;
+}
+
+export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcpServer {
+  const defaultClient = new HerdrClient({
     socketPath: config.socketPath,
     defaultTimeoutMs: config.requestTimeoutMs,
   });
-  const executeTool = createToolExecutor({
-    client,
-    maxWaitMs: config.maxWaitMs,
+  const clientsBySocket = new Map<string, HerdrClient>([[config.socketPath, defaultClient]]);
+  const ownership = new OwnershipRegistry({
+    allowUnownedClose: config.allowUnownedClose,
   });
+  const eventBuffer = new HerdrEventBuffer({
+    socketPath: config.socketPath,
+    maxEvents: config.eventBufferSize,
+  });
+
+  function resolveClientForRequest(url: URL): { client: HerdrClient; isDefault: boolean } {
+    const sessionParam = url.searchParams.get("session")?.trim();
+    if (!sessionParam) {
+      return { client: defaultClient, isDefault: true };
+    }
+    const targetSocketPath = resolveHerdrSocketPathForSession(sessionParam);
+    let client = clientsBySocket.get(targetSocketPath);
+    if (!client) {
+      client = new HerdrClient({
+        socketPath: targetSocketPath,
+        defaultTimeoutMs: config.requestTimeoutMs,
+      });
+      clientsBySocket.set(targetSocketPath, client);
+    }
+    return { client, isDefault: targetSocketPath === config.socketPath };
+  }
 
   async function handleJsonRpcMessage(
     message: unknown,
+    executeTool: (name: string, rawArgs: unknown) => Promise<unknown>,
   ): Promise<JsonRpcResponse | null> {
     if (!message || typeof message !== "object" || Array.isArray(message)) {
       return jsonRpcError(null, -32600, "Invalid Request");
@@ -210,18 +315,27 @@ export function createMcpHttpServer(config: ServerConfig): http.Server {
     }
   }
 
-  return http.createServer(async (req, res) => {
+  const httpServer = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+
+    const security = checkLoopbackSecurity(req, config);
+    if (!security.ok) {
+      sendJson(res, security.status, { error: security.reason });
+      return;
+    }
 
     if (url.pathname === "/health" && req.method === "GET") {
       try {
+        const { client } = resolveClientForRequest(url);
         const pong = await client.request("ping", {}, 3_000);
         sendJson(res, 200, {
           ok: true,
           server: SERVER_NAME,
           version: SERVER_VERSION,
-          socketPath: config.socketPath,
+          socketPath: client.socketPath,
           herdr: pong,
+          events: eventBuffer.status(),
+          ownership: ownership.summary(),
         });
       } catch (err) {
         sendJson(res, 503, {
@@ -229,6 +343,7 @@ export function createMcpHttpServer(config: ServerConfig): http.Server {
           server: SERVER_NAME,
           version: SERVER_VERSION,
           socketPath: config.socketPath,
+          events: eventBuffer.status(),
           error: err instanceof Error ? err.message : String(err),
         });
       }
@@ -240,7 +355,7 @@ export function createMcpHttpServer(config: ServerConfig): http.Server {
       return;
     }
 
-    if (!isAuthorized(req, config.token)) {
+    if (!isAuthorized(req, url, config.token)) {
       res.writeHead(401, {
         "Content-Type": "application/json; charset=utf-8",
         "WWW-Authenticate": 'Bearer realm="herdr-mcp-server"',
@@ -268,6 +383,21 @@ export function createMcpHttpServer(config: ServerConfig): http.Server {
       return;
     }
 
+    let requestClient: HerdrClient;
+    let isDefaultSocket: boolean;
+    try {
+      const resolved = resolveClientForRequest(url);
+      requestClient = resolved.client;
+      isDefaultSocket = resolved.isDefault;
+    } catch (err) {
+      sendJson(
+        res,
+        400,
+        jsonRpcError(null, -32602, err instanceof Error ? err.message : "Invalid session parameter"),
+      );
+      return;
+    }
+
     let rawBody: string;
     try {
       rawBody = await readBody(req);
@@ -288,14 +418,21 @@ export function createMcpHttpServer(config: ServerConfig): http.Server {
       return;
     }
 
+    const executeTool = createToolExecutor({
+      client: requestClient,
+      maxWaitMs: config.maxWaitMs,
+      ownership,
+      eventBuffer: isDefaultSocket ? eventBuffer : undefined,
+    });
+
     if (Array.isArray(parsed)) {
       if (parsed.length === 0) {
         sendJson(res, 400, jsonRpcError(null, -32600, "Invalid Request: empty batch"));
         return;
       }
-      const responses = (await Promise.all(parsed.map((item) => handleJsonRpcMessage(item)))).filter(
-        (item): item is JsonRpcResponse => item !== null,
-      );
+      const responses = (
+        await Promise.all(parsed.map((item) => handleJsonRpcMessage(item, executeTool)))
+      ).filter((item): item is JsonRpcResponse => item !== null);
       if (responses.length === 0) {
         res.writeHead(202);
         res.end();
@@ -305,7 +442,7 @@ export function createMcpHttpServer(config: ServerConfig): http.Server {
       return;
     }
 
-    const response = await handleJsonRpcMessage(parsed);
+    const response = await handleJsonRpcMessage(parsed, executeTool);
     if (response === null) {
       res.writeHead(202);
       res.end();
@@ -313,10 +450,16 @@ export function createMcpHttpServer(config: ServerConfig): http.Server {
     }
     sendJson(res, 200, response);
   });
+
+  return { httpServer, eventBuffer, ownership };
+}
+
+export function createMcpHttpServer(config: ServerConfig): http.Server {
+  return createMcpHttpServerWithRuntime(config).httpServer;
 }
 
 export async function startMcpHttpServer(config: ServerConfig): Promise<RunningMcpServer> {
-  const httpServer = createMcpHttpServer(config);
+  const { httpServer, eventBuffer, ownership } = createMcpHttpServerWithRuntime(config);
   await new Promise<void>((resolve, reject) => {
     httpServer.once("error", reject);
     httpServer.listen(config.port, config.host, () => {
@@ -325,18 +468,26 @@ export async function startMcpHttpServer(config: ServerConfig): Promise<RunningM
     });
   });
 
+  if (config.enableEvents) {
+    eventBuffer.start();
+  }
+
   const address = httpServer.address();
   const actualPort =
     address && typeof address === "object" ? address.port : config.port;
 
   return {
     httpServer,
+    eventBuffer,
+    ownership,
     host: config.host,
     port: actualPort,
     url: `http://${config.host}:${actualPort}/mcp`,
-    close: () =>
-      new Promise<void>((resolve, reject) => {
+    close: async () => {
+      eventBuffer.stop();
+      await new Promise<void>((resolve, reject) => {
         httpServer.close((err) => (err ? reject(err) : resolve()));
-      }),
+      });
+    },
   };
 }
