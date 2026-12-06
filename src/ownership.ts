@@ -32,6 +32,16 @@ export class OwnershipRegistry {
     }
   }
 
+  trackCreated(ids: {
+    workspace_id?: string | null;
+    tab_id?: string | null;
+    pane_id?: string | null;
+  }): void {
+    this.trackWorkspace(ids.workspace_id);
+    this.trackTab(ids.tab_id);
+    this.trackPane(ids.pane_id);
+  }
+
   trackFromCreateResult(result: Record<string, unknown>): void {
     const workspace = result.workspace as Record<string, unknown> | undefined;
     const tab = result.tab as Record<string, unknown> | undefined;

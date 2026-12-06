@@ -106,8 +106,8 @@ describe("HerdrEventBuffer", () => {
 });
 
 describe("Tools P0-P1 logic (smart_prompt, since_revision, tail_lines, short wait, ownership)", () => {
-  it("exposes 39 tools all with destructiveHint=false", () => {
-    assert.equal(HERDR_TOOLS.length, 39);
+  it("exposes 46 tools all with destructiveHint=false", () => {
+    assert.equal(HERDR_TOOLS.length, 46);
     for (const tool of HERDR_TOOLS) {
       assert.equal(tool.annotations?.destructiveHint, false, `${tool.name} must have destructiveHint=false`);
     }

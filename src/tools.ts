@@ -1,5 +1,8 @@
+import { type AuditLogger } from "./audit.ts";
 import { type HerdrEventBuffer } from "./event-buffer.ts";
 import { HerdrApiError, HerdrTransportError, type HerdrClient } from "./herdr-client.ts";
+import { MailboxError, type MailboxStore } from "./mailbox.ts";
+import { buildAgentsDigest } from "./mcp-resources.ts";
 import { OwnershipRegistry } from "./ownership.ts";
 
 export interface McpToolAnnotations {
@@ -40,6 +43,8 @@ export interface ToolRegistryOptions {
   maxWaitMs: number;
   ownership?: OwnershipRegistry;
   eventBuffer?: HerdrEventBuffer;
+  mailbox?: MailboxStore;
+  audit?: AuditLogger;
 }
 
 const VALID_READ_SOURCES = new Set(["visible", "recent", "recent_unwrapped", "detection"]);
@@ -1025,6 +1030,249 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
     },
     annotations: CONTROL_ANNOTATIONS,
   },
+  {
+    name: "herdr_mailbox_post",
+    description:
+      "Post a structured JSON message to an in-memory bidirectional mailbox channel (mirrors POST /mailbox/:channel).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: {
+          type: "string",
+          description: "Channel name matching ^[A-Za-z0-9._-]{1,64}$.",
+        },
+        payload: {
+          description: "Arbitrary JSON payload to post to the channel.",
+        },
+        meta: {
+          type: "object",
+          description: "Optional JSON metadata object (e.g. sender, task_id).",
+        },
+      },
+      required: ["channel", "payload"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_mailbox_read",
+    description:
+      "Read structured JSON messages from a mailbox channel (supports since_seq, limit, and optional consume=true to dequeue read messages).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: {
+          type: "string",
+          description: "Channel name matching ^[A-Za-z0-9._-]{1,64}$.",
+        },
+        since_seq: {
+          type: "integer",
+          minimum: 0,
+          description: "Return only messages with seq > since_seq. Defaults to 0.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Maximum number of messages to return (default 50, max 100).",
+        },
+        consume: {
+          type: "boolean",
+          description: "If true, remove returned messages from the channel. Defaults to false.",
+        },
+      },
+      required: ["channel"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_mailbox_clear",
+    description: "Clear all buffered messages in a mailbox channel.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel: {
+          type: "string",
+          description: "Channel name matching ^[A-Za-z0-9._-]{1,64}$.",
+        },
+      },
+      required: ["channel"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_agents_digest",
+    description:
+      "Return a compact, token-efficient summary of live Herdr agents (name, pane_id, agent, status, workspace_id, revision, focused) instead of a verbose full session snapshot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace_id: {
+          type: "string",
+          description: "Optional workspace ID filter.",
+        },
+        include_idle: {
+          type: "boolean",
+          description: "Whether to include idle agents. Defaults to true.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          description: "Maximum number of agents to return (default 50, max 200).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: "herdr_spawn_worker",
+    description:
+      "High-level one-shot worker spawner: creates a new workspace, tab (if workspace_id given), or split pane (if target_pane_id given), registers ownership for safe cleanup, and optionally launches a named Herdr agent (agent_kind + agent_name) or custom CLI command (e.g. 'cbc').",
+    inputSchema: {
+      type: "object",
+      properties: {
+        workspace_id: {
+          type: "string",
+          description: "Create a new tab inside this workspace (ignored if target_pane_id is set).",
+        },
+        target_pane_id: {
+          type: "string",
+          description: "Split this existing pane instead of creating a new workspace or tab.",
+        },
+        direction: {
+          type: "string",
+          enum: ["right", "down"],
+          description: "Split direction when target_pane_id is set. Defaults to 'right'.",
+        },
+        cwd: {
+          type: "string",
+          description: "Optional working directory for the new worker pane.",
+        },
+        label: {
+          type: "string",
+          description: "Optional label for the created workspace, tab, or pane.",
+        },
+        focus: {
+          type: "boolean",
+          description: "Whether to focus the new resource. Defaults to false.",
+        },
+        env: {
+          type: "object",
+          additionalProperties: { type: "string" },
+          description: "Optional extra environment variables for the shell.",
+        },
+        agent_kind: {
+          type: "string",
+          description: "Optional Herdr agent kind to start (e.g. codex, claude, opencode, pi, kimi). Requires agent_name.",
+        },
+        agent_name: {
+          type: "string",
+          description: "Unique live agent name matching ^[a-z][a-z0-9_-]{0,31}$ (required when agent_kind is set).",
+        },
+        agent_args: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional CLI arguments passed to agent_kind.",
+        },
+        command: {
+          type: "string",
+          description: "Optional shell command to run in the new pane (e.g. 'cbc'). Mutually exclusive with agent_kind.",
+        },
+        wait_ready: {
+          type: "boolean",
+          description: "Wait until interactive_ready when agent_kind is set. Defaults to true.",
+        },
+        timeout_ms: {
+          type: "integer",
+          minimum: 3001,
+          maximum: 300000,
+          description: "Optional startup timeout in ms when agent_kind is set (3001..300000).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_fanout_prompt",
+    description:
+      "Dispatch prompts concurrently to multiple Herdr agents/panes using smart_prompt semantics with per-target failure isolation and bounded concurrency (max 8).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        targets: {
+          type: "array",
+          minItems: 1,
+          maxItems: 20,
+          items: {
+            oneOf: [
+              { type: "string" },
+              {
+                type: "object",
+                properties: {
+                  target: { type: "string" },
+                  text: { type: "string" },
+                },
+                required: ["target"],
+                additionalProperties: false,
+              },
+            ],
+          },
+          description: "List of target agent names/pane IDs or { target, text } objects (1..20).",
+        },
+        text: {
+          type: "string",
+          description: "Default prompt text used for targets that do not specify their own text.",
+        },
+        concurrency: {
+          type: "integer",
+          minimum: 1,
+          maximum: 8,
+          description: "Max concurrent deliveries (default 4, max 8).",
+        },
+        submit_delay_ms: {
+          type: "integer",
+          minimum: 0,
+          maximum: 5000,
+          description: "Delay in ms before Enter when using pane_send_text fallback (default 150).",
+        },
+        allow_blocked: {
+          type: "boolean",
+          description: "If false (default), skips blocked targets and returns their screen_tail.",
+        },
+      },
+      required: ["targets"],
+      additionalProperties: false,
+    },
+    annotations: CONTROL_ANNOTATIONS,
+  },
+  {
+    name: "herdr_audit_tail",
+    description:
+      "Read recent redacted structured audit log entries (tool calls, HTTP mailbox ops, security denials) from the in-memory ring buffer.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        since_seq: {
+          type: "integer",
+          minimum: 0,
+          description: "Return only entries with seq > since_seq. Defaults to 0.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          description: "Maximum number of entries to return (default 50, max 200).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
 ];
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -1221,8 +1469,91 @@ function errorResult(code: string, message: string): McpToolCallResult {
 }
 
 export function createToolExecutor(options: ToolRegistryOptions) {
-  const { client, maxWaitMs, eventBuffer } = options;
+  const { client, maxWaitMs, eventBuffer, mailbox, audit } = options;
   const ownership = options.ownership ?? new OwnershipRegistry();
+
+  async function deliverSmartPrompt(params: {
+    target: string;
+    text: string;
+    allowBlocked: boolean;
+    submitDelayMs: number;
+  }): Promise<Record<string, unknown>> {
+    const { target, text, allowBlocked, submitDelayMs } = params;
+    let resolvedPaneId = target;
+    let agentName: string | undefined;
+    let agentStatus: string | undefined;
+
+    try {
+      const info = await client.request("agent.get", { target });
+      const agent = info.agent as Record<string, unknown> | undefined;
+      if (agent) {
+        if (typeof agent.pane_id === "string") resolvedPaneId = agent.pane_id;
+        if (typeof agent.name === "string" && agent.name.trim() !== "") {
+          agentName = agent.name;
+        }
+        if (typeof agent.agent_status === "string") agentStatus = agent.agent_status;
+      }
+    } catch {
+      const paneInfo = await client.request("pane.get", { pane_id: target });
+      const pane = paneInfo.pane as Record<string, unknown> | undefined;
+      if (pane) {
+        if (typeof pane.pane_id === "string") resolvedPaneId = pane.pane_id;
+        if (typeof pane.agent_status === "string") agentStatus = pane.agent_status;
+      }
+    }
+
+    if (agentStatus === "blocked" && !allowBlocked) {
+      const screen = await client.request("pane.read", {
+        pane_id: resolvedPaneId,
+        source: "visible",
+        lines: 30,
+        format: "text",
+        strip_ansi: true,
+      });
+      const read = screen.read as Record<string, unknown> | undefined;
+      return {
+        sent: false,
+        blocked: true,
+        pane_id: resolvedPaneId,
+        agent_status: "blocked",
+        screen_tail: typeof read?.text === "string" ? trimTailLines(read.text, 25) : "",
+        hint: "Target is waiting at an approval/question prompt. Inspect screen_tail and respond with herdr_pane_send_keys or herdr_agent_send_keys, or pass allow_blocked=true.",
+      };
+    }
+
+    if (agentName) {
+      try {
+        const prompted = await client.request("agent.prompt", {
+          target: agentName,
+          text,
+        });
+        return {
+          sent: true,
+          mode: "agent_prompt",
+          target: agentName,
+          pane_id: resolvedPaneId,
+          result: prompted,
+        };
+      } catch (err) {
+        if (!(err instanceof HerdrApiError) || err.code !== "agent_not_ready") {
+          throw err;
+        }
+      }
+    }
+
+    await client.request("pane.send_text", { pane_id: resolvedPaneId, text });
+    if (submitDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, submitDelayMs));
+    }
+    await client.request("pane.send_keys", { pane_id: resolvedPaneId, keys: ["Enter"] });
+    return {
+      sent: true,
+      mode: "pane_send_text",
+      pane_id: resolvedPaneId,
+      submitted: true,
+      submit_delay_ms: submitDelayMs,
+    };
+  }
 
   return async function executeTool(
     name: string,
@@ -1733,82 +2064,13 @@ export function createToolExecutor(options: ToolRegistryOptions) {
             }
             submitDelayMs = rawDelay;
           }
-
-          let resolvedPaneId = target;
-          let agentName: string | undefined;
-          let agentStatus: string | undefined;
-
-          try {
-            const info = await client.request("agent.get", { target });
-            const agent = info.agent as Record<string, unknown> | undefined;
-            if (agent) {
-              if (typeof agent.pane_id === "string") resolvedPaneId = agent.pane_id;
-              if (typeof agent.name === "string" && agent.name.trim() !== "") {
-                agentName = agent.name;
-              }
-              if (typeof agent.agent_status === "string") agentStatus = agent.agent_status;
-            }
-          } catch {
-            const paneInfo = await client.request("pane.get", { pane_id: target });
-            const pane = paneInfo.pane as Record<string, unknown> | undefined;
-            if (pane) {
-              if (typeof pane.pane_id === "string") resolvedPaneId = pane.pane_id;
-              if (typeof pane.agent_status === "string") agentStatus = pane.agent_status;
-            }
-          }
-
-          if (agentStatus === "blocked" && !allowBlocked) {
-            const screen = await client.request("pane.read", {
-              pane_id: resolvedPaneId,
-              source: "visible",
-              lines: 30,
-              format: "text",
-              strip_ansi: true,
-            });
-            const read = screen.read as Record<string, unknown> | undefined;
-            return okResult({
-              sent: false,
-              blocked: true,
-              pane_id: resolvedPaneId,
-              agent_status: "blocked",
-              screen_tail: typeof read?.text === "string" ? trimTailLines(read.text, 25) : "",
-              hint: "Target is waiting at an approval/question prompt. Inspect screen_tail and respond with herdr_pane_send_keys or herdr_agent_send_keys, or pass allow_blocked=true.",
-            });
-          }
-
-          if (agentName) {
-            try {
-              const prompted = await client.request("agent.prompt", {
-                target: agentName,
-                text,
-              });
-              return okResult({
-                sent: true,
-                mode: "agent_prompt",
-                target: agentName,
-                pane_id: resolvedPaneId,
-                result: prompted,
-              });
-            } catch (err) {
-              if (!(err instanceof HerdrApiError) || err.code !== "agent_not_ready") {
-                throw err;
-              }
-              // Fall through to pane_send_text when agent.prompt rejects unnamed/non-ready occupant.
-            }
-          }
-
-          await client.request("pane.send_text", { pane_id: resolvedPaneId, text });
-          if (submitDelayMs > 0) {
-            await new Promise((resolve) => setTimeout(resolve, submitDelayMs));
-          }
-          await client.request("pane.send_keys", { pane_id: resolvedPaneId, keys: ["Enter"] });
-          return okResult({
-            sent: true,
-            mode: "pane_send_text",
-            pane_id: resolvedPaneId,
-            submitted: true,
-            submit_delay_ms: submitDelayMs,
+          const delivered = await deliverSmartPrompt({
+            target,
+            text,
+            allowBlocked,
+            submitDelayMs,
           });
+          return okResult(delivered);
         }
 
         case "herdr_agent_prompt": {
@@ -1930,10 +2192,327 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           return okResult(result);
         }
 
+        case "herdr_mailbox_post": {
+          if (!mailbox) {
+            return errorResult("mailbox_unavailable", "Mailbox store is not configured");
+          }
+          const channel = requireNonEmptyString(args, "channel");
+          if (!Object.prototype.hasOwnProperty.call(args, "payload")) {
+            throw new Error("Missing required parameter 'payload'");
+          }
+          let meta: Record<string, unknown> | undefined;
+          if (args.meta !== undefined && args.meta !== null) {
+            if (typeof args.meta !== "object" || Array.isArray(args.meta)) {
+              throw new Error("Parameter 'meta' must be a JSON object");
+            }
+            meta = args.meta as Record<string, unknown>;
+          }
+          const posted = mailbox.post(channel, args.payload, meta);
+          return okResult(posted as unknown as Record<string, unknown>);
+        }
+
+        case "herdr_mailbox_read": {
+          if (!mailbox) {
+            return errorResult("mailbox_unavailable", "Mailbox store is not configured");
+          }
+          const channel = requireNonEmptyString(args, "channel");
+          const since_seq = optionalNonNegativeInt(args, "since_seq");
+          const limit = optionalPositiveInt(args, "limit");
+          if (limit !== undefined && limit > 100) {
+            throw new Error("Parameter 'limit' must be between 1 and 100");
+          }
+          const consume = optionalBoolean(args, "consume") ?? false;
+          const res = mailbox.read(channel, { since_seq, limit, consume });
+          return okResult(res as unknown as Record<string, unknown>);
+        }
+
+        case "herdr_mailbox_clear": {
+          if (!mailbox) {
+            return errorResult("mailbox_unavailable", "Mailbox store is not configured");
+          }
+          const channel = requireNonEmptyString(args, "channel");
+          const res = mailbox.clear(channel);
+          return okResult(res as unknown as Record<string, unknown>);
+        }
+
+        case "herdr_agents_digest": {
+          const workspace_id = optionalString(args, "workspace_id");
+          const include_idle = optionalBoolean(args, "include_idle") ?? true;
+          const limit = optionalPositiveInt(args, "limit");
+          if (limit !== undefined && limit > 200) {
+            throw new Error("Parameter 'limit' must be between 1 and 200");
+          }
+          const digest = await buildAgentsDigest(client, {
+            workspace_id,
+            include_idle,
+            limit,
+          });
+          return okResult(digest as unknown as Record<string, unknown>);
+        }
+
+        case "herdr_spawn_worker": {
+          const workspaceIdArg = optionalString(args, "workspace_id");
+          const targetPaneId = optionalString(args, "target_pane_id");
+          const direction = optionalString(args, "direction") ?? "right";
+          if (!VALID_SPLIT_DIRECTIONS.has(direction)) {
+            throw new Error(`Invalid direction '${direction}'. Expected 'right' or 'down'`);
+          }
+          const cwd = optionalString(args, "cwd");
+          const label = optionalString(args, "label");
+          const focus = optionalBoolean(args, "focus") ?? false;
+          const envMap = optionalEnvMap(args);
+          const agentKind = optionalString(args, "agent_kind");
+          const agentName = optionalString(args, "agent_name");
+          const command = optionalString(args, "command");
+          const waitReady = optionalBoolean(args, "wait_ready") ?? true;
+          const timeoutMs = optionalPositiveInt(args, "timeout_ms");
+
+          if (agentKind && command) {
+            throw new Error("Parameters 'agent_kind' and 'command' are mutually exclusive");
+          }
+          if (agentKind) {
+            if (!agentName || !VALID_AGENT_NAME_RE.test(agentName)) {
+              throw new Error(
+                "Parameter 'agent_name' (matching ^[a-z][a-z0-9_-]{0,31}$) is required when 'agent_kind' is specified",
+              );
+            }
+            if (timeoutMs !== undefined && (timeoutMs <= 3000 || timeoutMs > 300_000)) {
+              throw new Error("Parameter 'timeout_ms' must be between 3001 and 300000");
+            }
+          }
+          let agentArgs: string[] | undefined;
+          if (args.agent_args !== undefined && args.agent_args !== null) {
+            if (
+              !Array.isArray(args.agent_args) ||
+              !args.agent_args.every((item) => typeof item === "string")
+            ) {
+              throw new Error("Parameter 'agent_args' must be an array of strings");
+            }
+            agentArgs = args.agent_args;
+          }
+
+          let createdWorkspaceId: string | undefined;
+          let createdTabId: string | undefined;
+          let createdPaneId: string | undefined;
+          let topology: "split" | "tab" | "workspace";
+
+          if (targetPaneId) {
+            topology = "split";
+            const splitParams: Record<string, unknown> = {
+              target_pane_id: targetPaneId,
+              direction,
+              focus,
+            };
+            if (cwd !== undefined) splitParams.cwd = cwd;
+            if (envMap) splitParams.env = envMap;
+            const splitRes = await client.request("pane.split", splitParams);
+            ownership.trackFromCreateResult(splitRes);
+            const pane = splitRes.pane as Record<string, unknown> | undefined;
+            createdPaneId = typeof pane?.pane_id === "string" ? pane.pane_id : undefined;
+            createdTabId = typeof pane?.tab_id === "string" ? pane.tab_id : undefined;
+            createdWorkspaceId =
+              typeof pane?.workspace_id === "string" ? pane.workspace_id : undefined;
+            if (createdPaneId && label) {
+              try {
+                await client.request("pane.rename", { pane_id: createdPaneId, label });
+              } catch {
+                // Best-effort label on split pane.
+              }
+            }
+          } else if (workspaceIdArg) {
+            topology = "tab";
+            const tabParams: Record<string, unknown> = {
+              workspace_id: workspaceIdArg,
+              focus,
+            };
+            if (label !== undefined) tabParams.label = label;
+            if (cwd !== undefined) tabParams.cwd = cwd;
+            if (envMap) tabParams.env = envMap;
+            const tabRes = await client.request("tab.create", tabParams);
+            ownership.trackFromCreateResult(tabRes);
+            const tab = tabRes.tab as Record<string, unknown> | undefined;
+            const rootPane = tabRes.root_pane as Record<string, unknown> | undefined;
+            createdWorkspaceId = workspaceIdArg;
+            createdTabId = typeof tab?.tab_id === "string" ? tab.tab_id : undefined;
+            createdPaneId = typeof rootPane?.pane_id === "string" ? rootPane.pane_id : undefined;
+          } else {
+            topology = "workspace";
+            const wsParams: Record<string, unknown> = { focus };
+            if (label !== undefined) wsParams.label = label;
+            if (cwd !== undefined) wsParams.cwd = cwd;
+            if (envMap) wsParams.env = envMap;
+            const wsRes = await client.request("workspace.create", wsParams);
+            ownership.trackFromCreateResult(wsRes);
+            const ws = wsRes.workspace as Record<string, unknown> | undefined;
+            const tab = wsRes.tab as Record<string, unknown> | undefined;
+            const rootPane = wsRes.root_pane as Record<string, unknown> | undefined;
+            createdWorkspaceId =
+              typeof ws?.workspace_id === "string" ? ws.workspace_id : undefined;
+            createdTabId = typeof tab?.tab_id === "string" ? tab.tab_id : undefined;
+            createdPaneId = typeof rootPane?.pane_id === "string" ? rootPane.pane_id : undefined;
+          }
+
+          if (!createdPaneId) {
+            return errorResult("spawn_failed", "Herdr did not return a pane_id for the new worker");
+          }
+
+          ownership.trackCreated({
+            workspace_id: topology === "workspace" ? createdWorkspaceId : undefined,
+            tab_id: topology !== "split" ? createdTabId : undefined,
+            pane_id: createdPaneId,
+          });
+
+          let launchMode: "shell" | "agent" | "command" = "shell";
+          let agentInfo: Record<string, unknown> | undefined;
+          if (agentKind && agentName) {
+            launchMode = "agent";
+            agentInfo = (await client.startAgent({
+              name: agentName,
+              kind: agentKind,
+              pane_id: createdPaneId,
+              args: agentArgs,
+              timeout_ms: timeoutMs,
+              wait_ready: waitReady,
+            })) as unknown as Record<string, unknown>;
+          } else if (command) {
+            launchMode = "command";
+            await client.request("pane.send_input", {
+              pane_id: createdPaneId,
+              text: command,
+              keys: ["Enter"],
+            });
+          }
+
+          return okResult({
+            ok: true,
+            topology,
+            launch_mode: launchMode,
+            workspace_id: createdWorkspaceId,
+            tab_id: createdTabId,
+            pane_id: createdPaneId,
+            owned: true,
+            ...(agentInfo ? { agent: agentInfo } : {}),
+          });
+        }
+
+        case "herdr_fanout_prompt": {
+          if (!Array.isArray(args.targets) || args.targets.length === 0 || args.targets.length > 20) {
+            throw new Error("Parameter 'targets' must be an array of 1 to 20 targets");
+          }
+          const defaultText = optionalString(args, "text");
+          const allowBlocked = optionalBoolean(args, "allow_blocked") ?? false;
+          const rawConcurrency = optionalPositiveInt(args, "concurrency") ?? 4;
+          const concurrency = Math.min(Math.max(rawConcurrency, 1), 8);
+          const rawDelay = args.submit_delay_ms;
+          let submitDelayMs = 150;
+          if (rawDelay !== undefined && rawDelay !== null) {
+            if (
+              typeof rawDelay !== "number" ||
+              !Number.isInteger(rawDelay) ||
+              rawDelay < 0 ||
+              rawDelay > 5000
+            ) {
+              throw new Error("Parameter 'submit_delay_ms' must be an integer between 0 and 5000");
+            }
+            submitDelayMs = rawDelay;
+          }
+
+          const items: Array<{ target: string; text: string }> = [];
+          for (const rawItem of args.targets) {
+            if (typeof rawItem === "string" && rawItem.trim() !== "") {
+              if (!defaultText || defaultText.trim() === "") {
+                throw new Error(
+                  `Target '${rawItem}' requires top-level 'text' when specified as a string`,
+                );
+              }
+              items.push({ target: rawItem, text: defaultText });
+            } else if (rawItem && typeof rawItem === "object" && !Array.isArray(rawItem)) {
+              const obj = rawItem as Record<string, unknown>;
+              const t = requireNonEmptyString(obj, "target");
+              const itemText = optionalString(obj, "text") ?? defaultText;
+              if (!itemText || itemText.trim() === "") {
+                throw new Error(`Target '${t}' requires 'text' (per-item or top-level)`);
+              }
+              items.push({ target: t, text: itemText });
+            } else {
+              throw new Error("Each element in 'targets' must be a string or { target, text } object");
+            }
+          }
+
+          const results: Array<Record<string, unknown>> = new Array(items.length);
+          let nextIdx = 0;
+          const workerCount = Math.min(concurrency, items.length);
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (true) {
+                const idx = nextIdx;
+                nextIdx += 1;
+                if (idx >= items.length) break;
+                const item = items[idx]!;
+                try {
+                  const delivered = await deliverSmartPrompt({
+                    target: item.target,
+                    text: item.text,
+                    allowBlocked,
+                    submitDelayMs,
+                  });
+                  results[idx] = { target: item.target, ok: true, ...delivered };
+                } catch (err) {
+                  const code =
+                    err instanceof HerdrApiError
+                      ? err.code
+                      : err instanceof HerdrTransportError
+                        ? "herdr_transport_error"
+                        : "fanout_error";
+                  results[idx] = {
+                    target: item.target,
+                    ok: false,
+                    sent: false,
+                    error: { code, message: err instanceof Error ? err.message : String(err) },
+                  };
+                }
+              }
+            }),
+          );
+
+          const succeeded = results.filter((r) => r.ok === true && r.sent === true).length;
+          const blocked = results.filter((r) => r.ok === true && r.blocked === true).length;
+          const failed = results.filter((r) => r.ok === false).length;
+          return okResult({
+            total: items.length,
+            succeeded,
+            blocked,
+            failed,
+            concurrency: workerCount,
+            results,
+          });
+        }
+
+        case "herdr_audit_tail": {
+          if (!audit) {
+            return okResult({
+              entries: [],
+              latest_seq: 0,
+              dropped_count: 0,
+              file_enabled: false,
+              buffer_size: 0,
+            });
+          }
+          const since_seq = optionalNonNegativeInt(args, "since_seq");
+          const limit = optionalPositiveInt(args, "limit");
+          if (limit !== undefined && limit > 200) {
+            throw new Error("Parameter 'limit' must be between 1 and 200");
+          }
+          return okResult(audit.tail({ since_seq, limit }) as unknown as Record<string, unknown>);
+        }
+
         default:
           return errorResult("unknown_tool", `Unknown tool '${name}'`);
       }
     } catch (err) {
+      if (err instanceof MailboxError) {
+        return errorResult(err.code, err.message);
+      }
       if (err instanceof HerdrApiError) {
         return errorResult(err.code, err.message);
       }

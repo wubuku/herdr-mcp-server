@@ -301,6 +301,10 @@ describe("MCP Streamable HTTP server", () => {
       allowRemoteOrigin: false,
       enableEvents: true,
       eventBufferSize: 100,
+      mailboxMaxChannels: 64,
+      mailboxMaxMessages: 100,
+      auditBufferSize: 200,
+      auditLogPath: null,
     });
 
     const headers = {
@@ -384,7 +388,12 @@ describe("MCP Streamable HTTP server", () => {
         };
       };
       const names = new Set(listBody.result.tools.map((t) => t.name));
-      assert.equal(names.size, 39);
+      assert.equal(names.size, 46);
+      assert.ok(names.has("herdr_mailbox_post"));
+      assert.ok(names.has("herdr_agents_digest"));
+      assert.ok(names.has("herdr_spawn_worker"));
+      assert.ok(names.has("herdr_fanout_prompt"));
+      assert.ok(names.has("herdr_audit_tail"));
       assert.ok(names.has("herdr_events_poll"));
       assert.ok(names.has("herdr_smart_prompt"));
       assert.ok(names.has("herdr_worktree_create"));
@@ -479,7 +488,54 @@ describe("MCP Streamable HTTP server", () => {
       assert.equal(events[0]?.event, "agent.status_changed");
       assert.equal(events[0]?.data.agent_status, "done");
 
-      // 8. GET /mcp -> 405, DELETE /mcp -> 204
+      // 8. v0.3.0: Resources, Prompts, Bidirectional Mailbox HTTP + MCP, Audit Tail
+      const resList = await fetch(running.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 14, method: "resources/list" }),
+      });
+      const resListBody = (await resList.json()) as { result: { resources: Array<{ uri: string }> } };
+      assert.equal(resListBody.result.resources.length, 5);
+
+      const guideRead = await fetch(running.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 15,
+          method: "resources/read",
+          params: { uri: "herdr://guide/cli-agents" },
+        }),
+      });
+      const guideReadBody = (await guideRead.json()) as {
+        result: { contents: Array<{ text: string }> };
+      };
+      assert.match(guideReadBody.result.contents[0]!.text, /Do you want to proceed/);
+
+      const promptsList = await fetch(running.url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 16, method: "prompts/list" }),
+      });
+      const promptsListBody = (await promptsList.json()) as { result: { prompts: unknown[] } };
+      assert.equal(promptsListBody.result.prompts.length, 2);
+
+      const mbPost = await fetch(`http://${running.host}:${running.port}/mailbox/demo-ch`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ payload: { status: "done", count: 3 }, meta: { from: "worker" } }),
+      });
+      assert.equal(mbPost.status, 200);
+
+      const mbReadTool = await callTool(17, "herdr_mailbox_read", { channel: "demo-ch" });
+      assert.equal(mbReadTool.result.isError, false);
+      assert.equal((mbReadTool.result.structuredContent.messages as unknown[]).length, 1);
+
+      const auditTail = await callTool(18, "herdr_audit_tail", { limit: 20 });
+      assert.equal(auditTail.result.isError, false);
+      assert.ok((auditTail.result.structuredContent.entries as unknown[]).length >= 3);
+
+      // 9. GET /mcp -> 405, DELETE /mcp -> 204
       const getRes = await fetch(running.url, { method: "GET", headers });
       assert.equal(getRes.status, 405);
       const delRes = await fetch(running.url, { method: "DELETE", headers });

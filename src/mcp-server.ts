@@ -2,17 +2,26 @@ import crypto from "node:crypto";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
+import { AuditLogger, extractSafeArgKeys } from "./audit.ts";
 import {
   resolveHerdrSocketPathForSession,
   type ServerConfig,
 } from "./config.ts";
 import { HerdrEventBuffer } from "./event-buffer.ts";
 import { HerdrClient } from "./herdr-client.ts";
+import { MailboxError, MailboxStore, validateChannelName } from "./mailbox.ts";
+import {
+  getHerdrPrompt,
+  HERDR_PROMPTS,
+  HERDR_RESOURCES,
+  HERDR_SERVER_INSTRUCTIONS,
+  readHerdrResource,
+} from "./mcp-resources.ts";
 import { OwnershipRegistry } from "./ownership.ts";
 import { createToolExecutor, HERDR_TOOLS } from "./tools.ts";
 
 const SERVER_NAME = "herdr-mcp-server";
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.3.0";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 const MAX_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
@@ -102,7 +111,6 @@ function isLoopbackHost(host: string): boolean {
   if (LOOPBACK_HOSTS.has(normalized)) {
     return true;
   }
-  // Strip port from hostname:port or [::1]:port
   if (normalized.startsWith("[")) {
     const endBracket = normalized.indexOf("]");
     if (endBracket !== -1) {
@@ -193,6 +201,8 @@ export interface RunningMcpServer {
   httpServer: http.Server;
   eventBuffer: HerdrEventBuffer;
   ownership: OwnershipRegistry;
+  mailbox: MailboxStore;
+  audit: AuditLogger;
   host: string;
   port: number;
   url: string;
@@ -203,6 +213,8 @@ export interface CreatedMcpServer {
   httpServer: http.Server;
   eventBuffer: HerdrEventBuffer;
   ownership: OwnershipRegistry;
+  mailbox: MailboxStore;
+  audit: AuditLogger;
 }
 
 export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcpServer {
@@ -217,6 +229,14 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
   const eventBuffer = new HerdrEventBuffer({
     socketPath: config.socketPath,
     maxEvents: config.eventBufferSize,
+  });
+  const mailbox = new MailboxStore({
+    maxChannels: config.mailboxMaxChannels,
+    maxMessagesPerChannel: config.mailboxMaxMessages,
+  });
+  const audit = new AuditLogger({
+    bufferSize: config.auditBufferSize,
+    logPath: config.auditLogPath,
   });
 
   function resolveClientForRequest(url: URL): { client: HerdrClient; isDefault: boolean } {
@@ -238,7 +258,16 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
 
   async function handleJsonRpcMessage(
     message: unknown,
-    executeTool: (name: string, rawArgs: unknown) => Promise<unknown>,
+    ctx: {
+      client: HerdrClient;
+      isDefaultSocket: boolean;
+      serverBaseUrl: string;
+      executeTool: (name: string, rawArgs: unknown) => Promise<{
+        isError?: boolean;
+        structuredContent?: Record<string, unknown>;
+        content: Array<{ type: "text"; text: string }>;
+      }>;
+    },
   ): Promise<JsonRpcResponse | null> {
     if (!message || typeof message !== "object" || Array.isArray(message)) {
       return jsonRpcError(null, -32600, "Invalid Request");
@@ -252,7 +281,6 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
       return jsonRpcError(id, -32600, "Invalid Request: expected jsonrpc '2.0' and string method");
     }
 
-    // Notifications (no id) must not receive a JSON-RPC response body.
     if (!hasId) {
       return null;
     }
@@ -267,31 +295,24 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
             protocolVersion,
             capabilities: {
               tools: { listChanged: false },
+              resources: { subscribe: false, listChanged: false },
+              prompts: { listChanged: false },
             },
             serverInfo: {
               name: SERVER_NAME,
               version: SERVER_VERSION,
             },
+            instructions: HERDR_SERVER_INSTRUCTIONS,
           },
         };
       }
 
       case "ping": {
-        return {
-          jsonrpc: "2.0",
-          id,
-          result: {},
-        };
+        return { jsonrpc: "2.0", id, result: {} };
       }
 
       case "tools/list": {
-        return {
-          jsonrpc: "2.0",
-          id,
-          result: {
-            tools: HERDR_TOOLS,
-          },
-        };
+        return { jsonrpc: "2.0", id, result: { tools: HERDR_TOOLS } };
       }
 
       case "tools/call": {
@@ -302,12 +323,82 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
         if (typeof params.name !== "string" || params.name.trim() === "") {
           return jsonRpcError(id, -32602, "Invalid params: 'name' must be a non-empty string");
         }
-        const result = await executeTool(params.name, params.arguments);
-        return {
-          jsonrpc: "2.0",
-          id,
-          result,
-        };
+        const t0 = Date.now();
+        const result = await ctx.executeTool(params.name, params.arguments);
+        const errCode =
+          result.isError &&
+          result.structuredContent?.error &&
+          typeof result.structuredContent.error === "object"
+            ? String((result.structuredContent.error as Record<string, unknown>).code ?? "error")
+            : undefined;
+        audit.record({
+          kind: "tool",
+          action: params.name,
+          arg_keys: extractSafeArgKeys(params.arguments),
+          duration_ms: Date.now() - t0,
+          ...(errCode ? { error_code: errCode } : {}),
+        });
+        return { jsonrpc: "2.0", id, result };
+      }
+
+      case "resources/list": {
+        return { jsonrpc: "2.0", id, result: { resources: HERDR_RESOURCES } };
+      }
+
+      case "resources/read": {
+        if (!req.params || typeof req.params !== "object" || Array.isArray(req.params)) {
+          return jsonRpcError(id, -32602, "Invalid params: expected object with 'uri'");
+        }
+        const uri = (req.params as Record<string, unknown>).uri;
+        if (typeof uri !== "string" || uri.trim() === "") {
+          return jsonRpcError(id, -32602, "Invalid params: 'uri' must be a non-empty string");
+        }
+        try {
+          const read = await readHerdrResource(uri, {
+            client: ctx.client,
+            eventBuffer: ctx.isDefaultSocket ? eventBuffer : undefined,
+            mailbox,
+            ownership,
+          });
+          if (!read) {
+            return jsonRpcError(id, -32602, `Unknown resource URI: ${uri}`);
+          }
+          return { jsonrpc: "2.0", id, result: read };
+        } catch (err) {
+          return jsonRpcError(
+            id,
+            -32603,
+            err instanceof Error ? err.message : "Failed to read resource",
+          );
+        }
+      }
+
+      case "prompts/list": {
+        return { jsonrpc: "2.0", id, result: { prompts: HERDR_PROMPTS } };
+      }
+
+      case "prompts/get": {
+        if (!req.params || typeof req.params !== "object" || Array.isArray(req.params)) {
+          return jsonRpcError(id, -32602, "Invalid params: expected object with 'name'");
+        }
+        const params = req.params as Record<string, unknown>;
+        const promptName = params.name;
+        if (typeof promptName !== "string" || promptName.trim() === "") {
+          return jsonRpcError(id, -32602, "Invalid params: 'name' must be a non-empty string");
+        }
+        const promptArgs =
+          params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+            ? (params.arguments as Record<string, unknown>)
+            : undefined;
+        const prompt = getHerdrPrompt(promptName, promptArgs, ctx.serverBaseUrl);
+        if (!prompt) {
+          return jsonRpcError(
+            id,
+            -32602,
+            `Unknown prompt or missing required arguments for '${promptName}'`,
+          );
+        }
+        return { jsonrpc: "2.0", id, result: prompt };
       }
 
       default:
@@ -316,10 +407,18 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
   }
 
   const httpServer = http.createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+    const reqStart = Date.now();
+    const serverBaseUrl = `http://${req.headers.host ?? `${config.host}:${config.port}`}`;
+    const url = new URL(req.url ?? "/", serverBaseUrl);
 
     const security = checkLoopbackSecurity(req, config);
     if (!security.ok) {
+      audit.record({
+        kind: "security",
+        action: "loopback.denied",
+        status: security.status,
+        error_code: "forbidden_origin_or_host",
+      });
       sendJson(res, security.status, { error: security.reason });
       return;
     }
@@ -336,6 +435,7 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
           herdr: pong,
           events: eventBuffer.status(),
           ownership: ownership.summary(),
+          mailbox: { channels: mailbox.channels().length, max_channels: mailbox.maxChannels },
         });
       } catch (err) {
         sendJson(res, 503, {
@@ -350,12 +450,173 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
       return;
     }
 
+    // Bidirectional HTTP Mailbox endpoint: POST/GET /mailbox/:channel
+    if (url.pathname.startsWith("/mailbox/")) {
+      if (!isAuthorized(req, url, config.token)) {
+        audit.record({
+          kind: "security",
+          action: "mailbox.auth_denied",
+          status: 401,
+          error_code: "unauthorized",
+        });
+        res.writeHead(401, {
+          "Content-Type": "application/json; charset=utf-8",
+          "WWW-Authenticate": 'Bearer realm="herdr-mcp-server"',
+        });
+        res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
+
+      const rawSegment = url.pathname.slice("/mailbox/".length);
+      let channel: string;
+      try {
+        channel = decodeURIComponent(rawSegment);
+        validateChannelName(channel);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Invalid channel";
+        sendJson(res, 400, { error: { code: "invalid_channel", message: msg } });
+        return;
+      }
+
+      if (req.method === "GET") {
+        const sinceRaw = url.searchParams.get("since_seq");
+        const limitRaw = url.searchParams.get("limit");
+        const consumeRaw = url.searchParams.get("consume");
+
+        let since_seq: number | undefined;
+        let limit: number | undefined;
+        let consume = false;
+
+        if (sinceRaw !== null && sinceRaw !== "") {
+          const n = Number.parseInt(sinceRaw, 10);
+          if (!Number.isInteger(n) || n < 0 || String(n) !== sinceRaw) {
+            sendJson(res, 400, {
+              error: { code: "invalid_params", message: "since_seq must be a non-negative integer" },
+            });
+            return;
+          }
+          since_seq = n;
+        }
+        if (limitRaw !== null && limitRaw !== "") {
+          const n = Number.parseInt(limitRaw, 10);
+          if (!Number.isInteger(n) || n < 1 || n > 100 || String(n) !== limitRaw) {
+            sendJson(res, 400, {
+              error: { code: "invalid_params", message: "limit must be an integer between 1 and 100" },
+            });
+            return;
+          }
+          limit = n;
+        }
+        if (consumeRaw !== null && consumeRaw !== "") {
+          if (consumeRaw === "true" || consumeRaw === "1") {
+            consume = true;
+          } else if (consumeRaw === "false" || consumeRaw === "0") {
+            consume = false;
+          } else {
+            sendJson(res, 400, {
+              error: { code: "invalid_params", message: "consume must be true or false" },
+            });
+            return;
+          }
+        }
+
+        const result = mailbox.read(channel, { since_seq, limit, consume });
+        audit.record({
+          kind: "http",
+          action: "mailbox.get",
+          target: channel,
+          status: 200,
+          duration_ms: Date.now() - reqStart,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === "POST") {
+        let rawBody: string;
+        try {
+          rawBody = await readBody(req);
+        } catch (err) {
+          sendJson(res, 413, {
+            error: { code: "body_too_large", message: err instanceof Error ? err.message : "Body read failed" },
+          });
+          return;
+        }
+
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch {
+          sendJson(res, 400, { error: { code: "invalid_payload", message: "Body must be valid JSON" } });
+          return;
+        }
+
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !("payload" in parsed)) {
+          sendJson(res, 400, {
+            error: { code: "invalid_payload", message: "Body must be a JSON object containing 'payload'" },
+          });
+          return;
+        }
+
+        const bodyObj = parsed as Record<string, unknown>;
+        const meta =
+          bodyObj.meta !== undefined && bodyObj.meta !== null
+            ? typeof bodyObj.meta === "object" && !Array.isArray(bodyObj.meta)
+              ? (bodyObj.meta as Record<string, unknown>)
+              : null
+            : undefined;
+        if (meta === null) {
+          sendJson(res, 400, {
+            error: { code: "invalid_payload", message: "'meta' must be a JSON object if provided" },
+          });
+          return;
+        }
+
+        try {
+          const posted = mailbox.post(channel, bodyObj.payload, meta);
+          audit.record({
+            kind: "http",
+            action: "mailbox.post",
+            target: channel,
+            status: 200,
+            duration_ms: Date.now() - reqStart,
+          });
+          sendJson(res, 200, posted);
+        } catch (err) {
+          const code = err instanceof MailboxError ? err.code : "mailbox_error";
+          const status = code === "channel_limit" ? 429 : 400;
+          audit.record({
+            kind: "http",
+            action: "mailbox.post",
+            target: channel,
+            status,
+            error_code: code,
+            duration_ms: Date.now() - reqStart,
+          });
+          sendJson(res, status, {
+            error: { code, message: err instanceof Error ? err.message : String(err) },
+          });
+        }
+        return;
+      }
+
+      res.writeHead(405, { Allow: "GET, POST" });
+      res.end();
+      return;
+    }
+
     if (url.pathname !== "/mcp") {
-      sendJson(res, 404, { error: "Not Found. Use POST /mcp or GET /health." });
+      sendJson(res, 404, { error: "Not Found. Use POST /mcp, /mailbox/:channel, or GET /health." });
       return;
     }
 
     if (!isAuthorized(req, url, config.token)) {
+      audit.record({
+        kind: "security",
+        action: "mcp.auth_denied",
+        status: 401,
+        error_code: "unauthorized",
+      });
       res.writeHead(401, {
         "Content-Type": "application/json; charset=utf-8",
         "WWW-Authenticate": 'Bearer realm="herdr-mcp-server"',
@@ -371,7 +632,6 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
     }
 
     if (req.method === "GET") {
-      // Stateless Streamable HTTP server does not keep standalone SSE streams.
       res.writeHead(405, { Allow: "POST, DELETE" });
       res.end();
       return;
@@ -423,7 +683,16 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
       maxWaitMs: config.maxWaitMs,
       ownership,
       eventBuffer: isDefaultSocket ? eventBuffer : undefined,
+      mailbox,
+      audit,
     });
+
+    const rpcCtx = {
+      client: requestClient,
+      isDefaultSocket,
+      serverBaseUrl,
+      executeTool,
+    };
 
     if (Array.isArray(parsed)) {
       if (parsed.length === 0) {
@@ -431,7 +700,7 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
         return;
       }
       const responses = (
-        await Promise.all(parsed.map((item) => handleJsonRpcMessage(item, executeTool)))
+        await Promise.all(parsed.map((item) => handleJsonRpcMessage(item, rpcCtx)))
       ).filter((item): item is JsonRpcResponse => item !== null);
       if (responses.length === 0) {
         res.writeHead(202);
@@ -442,7 +711,7 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
       return;
     }
 
-    const response = await handleJsonRpcMessage(parsed, executeTool);
+    const response = await handleJsonRpcMessage(parsed, rpcCtx);
     if (response === null) {
       res.writeHead(202);
       res.end();
@@ -451,7 +720,7 @@ export function createMcpHttpServerWithRuntime(config: ServerConfig): CreatedMcp
     sendJson(res, 200, response);
   });
 
-  return { httpServer, eventBuffer, ownership };
+  return { httpServer, eventBuffer, ownership, mailbox, audit };
 }
 
 export function createMcpHttpServer(config: ServerConfig): http.Server {
@@ -459,7 +728,8 @@ export function createMcpHttpServer(config: ServerConfig): http.Server {
 }
 
 export async function startMcpHttpServer(config: ServerConfig): Promise<RunningMcpServer> {
-  const { httpServer, eventBuffer, ownership } = createMcpHttpServerWithRuntime(config);
+  const { httpServer, eventBuffer, ownership, mailbox, audit } =
+    createMcpHttpServerWithRuntime(config);
   await new Promise<void>((resolve, reject) => {
     httpServer.once("error", reject);
     httpServer.listen(config.port, config.host, () => {
@@ -480,6 +750,8 @@ export async function startMcpHttpServer(config: ServerConfig): Promise<RunningM
     httpServer,
     eventBuffer,
     ownership,
+    mailbox,
+    audit,
     host: config.host,
     port: actualPort,
     url: `http://${config.host}:${actualPort}/mcp`,

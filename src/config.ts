@@ -12,6 +12,10 @@ export interface ServerConfig {
   allowRemoteOrigin: boolean;
   enableEvents: boolean;
   eventBufferSize: number;
+  mailboxMaxChannels: number;
+  mailboxMaxMessages: number;
+  auditBufferSize: number;
+  auditLogPath: string | null;
 }
 
 const DEFAULT_HOST = "127.0.0.1";
@@ -19,6 +23,9 @@ const DEFAULT_PORT = 8787;
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_WAIT_MS = 120_000;
 const DEFAULT_EVENT_BUFFER_SIZE = 500;
+const DEFAULT_MAILBOX_MAX_CHANNELS = 64;
+const DEFAULT_MAILBOX_MAX_MESSAGES = 100;
+const DEFAULT_AUDIT_BUFFER_SIZE = 200;
 const SESSION_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 export function resolveHerdrConfigDir(env: NodeJS.ProcessEnv = process.env): string {
@@ -106,6 +113,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     DEFAULT_EVENT_BUFFER_SIZE,
     "HERDR_MCP_EVENT_BUFFER_SIZE",
   );
+  const mailboxMaxChannels = parsePositiveInt(
+    env.HERDR_MCP_MAILBOX_MAX_CHANNELS,
+    DEFAULT_MAILBOX_MAX_CHANNELS,
+    "HERDR_MCP_MAILBOX_MAX_CHANNELS",
+  );
+  const mailboxMaxMessages = parsePositiveInt(
+    env.HERDR_MCP_MAILBOX_MAX_MESSAGES,
+    DEFAULT_MAILBOX_MAX_MESSAGES,
+    "HERDR_MCP_MAILBOX_MAX_MESSAGES",
+  );
+  const auditBufferSize = parsePositiveInt(
+    env.HERDR_MCP_AUDIT_BUFFER_SIZE,
+    DEFAULT_AUDIT_BUFFER_SIZE,
+    "HERDR_MCP_AUDIT_BUFFER_SIZE",
+  );
+  const auditLogPath = env.HERDR_MCP_AUDIT_LOG_PATH?.trim() || null;
 
   return {
     host,
@@ -118,5 +141,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     allowRemoteOrigin,
     enableEvents,
     eventBufferSize,
+    mailboxMaxChannels,
+    mailboxMaxMessages,
+    auditBufferSize,
+    auditLogPath,
   };
 }
