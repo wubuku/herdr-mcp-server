@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TOKEN = `e2e-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
 const E2E_LABEL = `HERDR_E2E_${Date.now()}`;
+const AUDIT_SECRET = `E2E_PROMPT_SECRET_${Math.random().toString(36).slice(2, 12)}`;
 
 interface HttpResult {
   status: number;
@@ -48,6 +49,7 @@ let childStderr = "";
 let rpcId = 0;
 let passedChecks = 0;
 const created: CreatedIds = {};
+const extraCreated: CreatedIds = {};
 let foreignPaneId: string | undefined;
 
 function log(message: string): void {
@@ -282,6 +284,11 @@ async function cleanup(): Promise<void> {
     if (created.workspace_id) {
       closers.push(["herdr_workspace_close", { workspace_id: created.workspace_id }]);
     }
+    if (extraCreated.pane_id) closers.push(["herdr_pane_close", { pane_id: extraCreated.pane_id }]);
+    if (extraCreated.tab_id) closers.push(["herdr_tab_close", { tab_id: extraCreated.tab_id }]);
+    if (extraCreated.workspace_id) {
+      closers.push(["herdr_workspace_close", { workspace_id: extraCreated.workspace_id }]);
+    }
     for (const [name, args] of closers) {
       try {
         const call = await callToolRaw(name, args);
@@ -292,17 +299,18 @@ async function cleanup(): Promise<void> {
     }
   }
 
-  if (created.workspace_id) {
+  for (const workspaceId of [created.workspace_id, extraCreated.workspace_id]) {
+    if (!workspaceId) continue;
     try {
       const list = await directHerdr("workspace.list", {});
       const stillThere = (list?.workspaces ?? []).some(
-        (ws: any) => ws?.workspace_id === created.workspace_id,
+        (ws: any) => ws?.workspace_id === workspaceId,
       );
       if (stillThere) {
-        await directHerdr("workspace.close", { workspace_id: created.workspace_id });
-        log(`  direct workspace.close fallback succeeded for ${created.workspace_id}`);
+        await directHerdr("workspace.close", { workspace_id: workspaceId });
+        log(`  direct workspace.close fallback succeeded for ${workspaceId}`);
       } else {
-        log(`  workspace ${created.workspace_id} already gone`);
+        log(`  workspace ${workspaceId} already gone`);
       }
     } catch (err) {
       log(`  WARN direct cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -459,7 +467,7 @@ async function main(): Promise<void> {
     });
 
     let tools: any[] = [];
-    await check("initialize + tools/list -> 39 safe tools", async () => {
+    await check("initialize + tools/list -> 46 safe tools", async () => {
       const init = await rpc("initialize", {
         protocolVersion: "2025-03-26",
         capabilities: {},
@@ -471,14 +479,97 @@ async function main(): Promise<void> {
       const listed = await rpc("tools/list");
       assert.equal(listed.status, 200, listed.text);
       tools = listed.json.result.tools;
-      assert.equal(tools.length, 39, `expected 39 tools, got ${tools.length}`);
+      assert.equal(tools.length, 46, `expected 46 tools, got ${tools.length}`);
       for (const t of tools) {
         assert.equal(t.annotations?.destructiveHint, false, `destructive hint on ${t.name}`);
       }
       const names = new Set(tools.map((t) => t.name));
       assert.ok(!names.has("server_stop"), "server_stop must not be exposed");
       assert.ok(!names.has("worktree_remove"), "worktree_remove must not be exposed");
+      for (const required of [
+        "herdr_mailbox_post",
+        "herdr_mailbox_read",
+        "herdr_mailbox_clear",
+        "herdr_agents_digest",
+        "herdr_spawn_worker",
+        "herdr_fanout_prompt",
+        "herdr_audit_tail",
+      ]) {
+        assert.ok(names.has(required), `missing v0.3.0 tool: ${required}`);
+      }
       log(`        tools=${tools.length} destructiveHint=false for all`);
+    });
+
+    await check("initialize.instructions + resources/prompts capabilities", async () => {
+      const res = await rpc("initialize", {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "e2e-live", version: "1.0" },
+      });
+      assert.equal(res.status, 200, res.text);
+      const result = res.json.result;
+      assert.equal(result.serverInfo.version, "0.3.0", res.text);
+      assert.equal(typeof result.instructions, "string", res.text);
+      assert.ok(result.instructions.length > 80, `instructions too short: ${result.instructions}`);
+      assert.equal(result.capabilities.tools.listChanged, false, res.text);
+      assert.equal(result.capabilities.resources.subscribe, false, res.text);
+      assert.equal(result.capabilities.resources.listChanged, false, res.text);
+      assert.equal(result.capabilities.prompts.listChanged, false, res.text);
+      log(`        instructions=${result.instructions.length} chars, version=${result.serverInfo.version}`);
+    });
+
+    const httpChannel = `e2e.http.${process.pid}`;
+    await check("POST/GET /mailbox/:channel roundtrip + since_seq + consume", async () => {
+      const posted = await post(
+        { payload: { kind: "callback", value: "HERDR_E2E_MAILBOX_OK" }, meta: { sender: "e2e" } },
+        { path: `/mailbox/${httpChannel}` },
+      );
+      assert.equal(posted.status, 200, posted.text);
+      assert.equal(posted.json.ok, true, posted.text);
+      assert.equal(posted.json.channel, httpChannel, posted.text);
+      const seq = posted.json.seq;
+      assert.ok(Number.isInteger(seq) && seq > 0, posted.text);
+
+      const read = await http(`/mailbox/${httpChannel}`, {
+        method: "GET",
+        headers: authHeaders(),
+      });
+      assert.equal(read.status, 200, read.text);
+      const msg = (read.json.messages ?? []).find((m: any) => m.seq === seq);
+      assert.ok(msg, read.text);
+      assert.equal(msg.payload.value, "HERDR_E2E_MAILBOX_OK", read.text);
+      assert.equal(msg.meta.sender, "e2e", read.text);
+
+      const since = await http(`/mailbox/${httpChannel}?since_seq=${seq}`, {
+        method: "GET",
+        headers: authHeaders(),
+      });
+      assert.equal(since.status, 200, since.text);
+      assert.equal(since.json.messages.length, 0, since.text);
+      assert.equal(since.json.latest_seq, seq, since.text);
+
+      const consumed = await http(`/mailbox/${httpChannel}?consume=true`, {
+        method: "GET",
+        headers: authHeaders(),
+      });
+      assert.equal(consumed.status, 200, consumed.text);
+      assert.ok(consumed.json.messages.length >= 1, consumed.text);
+      assert.equal(consumed.json.latest_seq, seq, consumed.text);
+
+      const after = await http(`/mailbox/${httpChannel}`, {
+        method: "GET",
+        headers: authHeaders(),
+      });
+      assert.equal(after.json.messages.length, 0, after.text);
+      log(`        channel=${httpChannel} seq=${seq} consumed`);
+    });
+
+    await check("mailbox HTTP guards: 400 invalid channel, 401 no token", async () => {
+      const bad = await post({ payload: 1 }, { path: "/mailbox/bad%21channel" });
+      assert.equal(bad.status, 400, bad.text);
+      assert.equal(bad.json.error.code, "invalid_channel", bad.text);
+      const noAuth = await http(`/mailbox/${httpChannel}`, { method: "GET" });
+      assert.equal(noAuth.status, 401, noAuth.text);
     });
 
     log("\n[2] Real Herdr read-only discovery");
@@ -721,6 +812,206 @@ async function main(): Promise<void> {
       created.tab_id = undefined;
       created.workspace_id = undefined;
       log("        all three owned resources reclaimed");
+    });
+
+    log("\n[4] MCP resources & prompts");
+
+    await check("resources/list -> 5 resources including CLI guide", async () => {
+      const res = await rpc("resources/list");
+      assert.equal(res.status, 200, res.text);
+      const resources: any[] = res.json.result.resources;
+      assert.equal(resources.length, 5, res.text);
+      const uris = new Set(resources.map((r) => r.uri));
+      for (const uri of [
+        "herdr://agents/digest",
+        "herdr://events/recent",
+        "herdr://mailbox/channels",
+        "herdr://ownership/summary",
+        "herdr://guide/cli-agents",
+      ]) {
+        assert.ok(uris.has(uri), `missing resource ${uri}`);
+      }
+      log(`        resources=${resources.length}`);
+    });
+
+    await check("resources/read -> CLI guide + agents/digest", async () => {
+      const guide = await rpc("resources/read", { uri: "herdr://guide/cli-agents" });
+      assert.equal(guide.status, 200, guide.text);
+      const guideContent = guide.json.result.contents[0];
+      assert.equal(guideContent.uri, "herdr://guide/cli-agents", guide.text);
+      assert.equal(guideContent.mimeType, "text/markdown", guide.text);
+      assert.ok(guideContent.text.includes("Enter"), "guide should mention Enter");
+      assert.ok(guideContent.text.includes("/model"), "guide should mention /model");
+
+      const digest = await rpc("resources/read", { uri: "herdr://agents/digest" });
+      assert.equal(digest.status, 200, digest.text);
+      const digestContent = digest.json.result.contents[0];
+      assert.equal(digestContent.mimeType, "application/json", digest.text);
+      const parsed = JSON.parse(digestContent.text);
+      assert.ok(Array.isArray(parsed.agents), digest.text);
+      assert.ok(typeof parsed.total === "number", digest.text);
+      const unknown = await rpc("resources/read", { uri: "herdr://no/such" });
+      assert.equal(unknown.json.error.code, -32602, unknown.text);
+      log(`        guide=${guideContent.text.length} chars digestTotal=${parsed.total}`);
+    });
+
+    await check("prompts/list(2) + prompts/get(delegate_with_callback)", async () => {
+      const listed = await rpc("prompts/list");
+      assert.equal(listed.status, 200, listed.text);
+      const prompts: any[] = listed.json.result.prompts;
+      assert.equal(prompts.length, 2, listed.text);
+      const names = new Set(prompts.map((p) => p.name));
+      assert.ok(names.has("herdr_external_orchestration_guide"), listed.text);
+      assert.ok(names.has("herdr_delegate_with_callback"), listed.text);
+
+      const got = await rpc("prompts/get", {
+        name: "herdr_delegate_with_callback",
+        arguments: { target: "wF:p3", task: "run e2e", callback_channel: httpChannel },
+      });
+      assert.equal(got.status, 200, got.text);
+      const messages = got.json.result.messages;
+      assert.equal(messages.length, 1, got.text);
+      assert.equal(messages[0].role, "user", got.text);
+      const text = messages[0].content.text;
+      assert.ok(text.includes("wF:p3") && text.includes(httpChannel), got.text);
+      log(`        prompts=${prompts.length} delegateText=${text.length} chars`);
+    });
+
+    log("\n[5] Mailbox MCP tools");
+
+    await check("herdr_mailbox_post/read/clear over HTTP", async () => {
+      const toolChannel = `e2e.tool.${process.pid}`;
+      const posted = await tool("herdr_mailbox_post", {
+        channel: toolChannel,
+        payload: { task: "HERDR_E2E_TOOL_MAILBOX_OK" },
+        meta: { sender: "e2e-tool" },
+      });
+      assert.equal(posted.ok, true, JSON.stringify(posted));
+      const seq = posted.seq;
+      assert.ok(Number.isInteger(seq) && seq > 0, JSON.stringify(posted));
+
+      const read = await tool("herdr_mailbox_read", { channel: toolChannel });
+      assert.equal(read.ok, true, JSON.stringify(read));
+      assert.ok(read.messages.some((m: any) => m.seq === seq), JSON.stringify(read));
+      assert.equal(read.latest_seq, seq, JSON.stringify(read));
+
+      const consumed = await tool("herdr_mailbox_read", {
+        channel: toolChannel,
+        consume: true,
+      });
+      assert.ok(consumed.messages.length >= 1, JSON.stringify(consumed));
+      const empty = await tool("herdr_mailbox_read", { channel: toolChannel });
+      assert.equal(empty.messages.length, 0, JSON.stringify(empty));
+
+      const cleared = await tool("herdr_mailbox_clear", { channel: toolChannel });
+      assert.equal(cleared.ok, true, JSON.stringify(cleared));
+      assert.equal(typeof cleared.cleared, "number", JSON.stringify(cleared));
+      log(`        channel=${toolChannel} seq=${seq} cleared=${cleared.cleared}`);
+    });
+
+    log("\n[6] v0.3.0 orchestration primitives");
+
+    await check("herdr_agents_digest returns compact whitelisted fields", async () => {
+      const digest = await tool("herdr_agents_digest", { limit: 5 });
+      assert.ok(digest.total >= 0, JSON.stringify(digest).slice(0, 300));
+      assert.ok(digest.shown <= 5, JSON.stringify(digest).slice(0, 300));
+      for (const a of digest.agents ?? []) {
+        for (const key of ["pane_id", "agent_status", "workspace_id", "revision", "focused"]) {
+          assert.ok(Object.prototype.hasOwnProperty.call(a, key), `digest missing ${key}`);
+        }
+        for (const forbidden of ["cwd", "terminal_title", "agent_session", "text"]) {
+          assert.ok(!Object.prototype.hasOwnProperty.call(a, forbidden), `digest leaked ${forbidden}`);
+        }
+      }
+      log(`        total=${digest.total} shown=${digest.shown} truncated=${digest.truncated}`);
+    });
+
+    await check("herdr_spawn_worker registers owned workspace worker", async () => {
+      const spawned = await tool("herdr_spawn_worker", {
+        label: `${E2E_LABEL}_SPAWN`,
+        cwd: ROOT,
+        command: "echo HERDR_E2E_SPAWN_OK",
+        focus: false,
+      });
+      assert.equal(spawned.ok, true, JSON.stringify(spawned).slice(0, 500));
+      assert.equal(spawned.topology, "workspace", JSON.stringify(spawned).slice(0, 500));
+      assert.equal(spawned.launch_mode, "command", JSON.stringify(spawned).slice(0, 500));
+      assert.equal(spawned.owned, true, JSON.stringify(spawned).slice(0, 500));
+      extraCreated.workspace_id = spawned.workspace_id;
+      extraCreated.tab_id = spawned.tab_id;
+      extraCreated.pane_id = spawned.pane_id;
+      assert.ok(extraCreated.workspace_id, JSON.stringify(spawned).slice(0, 500));
+      assert.ok(extraCreated.pane_id, JSON.stringify(spawned).slice(0, 500));
+
+      const ownership = await rpc("resources/read", { uri: "herdr://ownership/summary" });
+      assert.equal(ownership.status, 200, ownership.text);
+      assert.ok(
+        ownership.json.result.contents[0].text.includes(extraCreated.workspace_id ?? ""),
+        ownership.text.slice(0, 500),
+      );
+      log(`        workspace=${extraCreated.workspace_id} pane=${extraCreated.pane_id}`);
+    });
+
+    await check("herdr_fanout_prompt isolates a single target failure", async () => {
+      const badTarget = `wZZ:no-such-${process.pid}`;
+      const result = await tool("herdr_fanout_prompt", {
+        targets: [extraCreated.pane_id, badTarget],
+        text: `echo ${AUDIT_SECRET}`,
+        concurrency: 2,
+      });
+      assert.equal(result.total, 2, JSON.stringify(result).slice(0, 600));
+      assert.equal(result.failed, 1, JSON.stringify(result).slice(0, 600));
+      assert.ok(result.succeeded >= 1, JSON.stringify(result).slice(0, 600));
+      assert.equal(result.results[0].ok, true, JSON.stringify(result).slice(0, 600));
+      assert.equal(result.results[1].ok, false, JSON.stringify(result).slice(0, 600));
+      assert.ok(result.results[1].error?.code, JSON.stringify(result).slice(0, 600));
+      log(`        succeeded=${result.succeeded} failed=${result.failed} blocked=${result.blocked}`);
+    });
+
+    await check("herdr_audit_tail returns redacted entries only", async () => {
+      const tailed = await tool("herdr_audit_tail", { limit: 200 });
+      const serialized = JSON.stringify(tailed);
+      assert.ok(Array.isArray(tailed.entries), serialized.slice(0, 300));
+      assert.ok(tailed.entries.length > 0, serialized.slice(0, 300));
+      assert.ok(!serialized.includes(TOKEN), "audit leaked the HTTP token");
+      assert.ok(!serialized.includes(AUDIT_SECRET), "audit leaked the prompt body");
+      for (const entry of tailed.entries) {
+        assert.equal(entry.redacted, true, JSON.stringify(entry));
+      }
+      log(`        entries=${tailed.entries.length} latest_seq=${tailed.latest_seq}`);
+    });
+
+    await check("ownership: reclaim spawned worker pane -> tab -> workspace", async () => {
+      const paneClose = await callToolRaw("herdr_pane_close", { pane_id: extraCreated.pane_id });
+      assert.equal(paneClose.isError, false, JSON.stringify(paneClose.data).slice(0, 400));
+      const tabsCall = await callToolRaw("herdr_tab_list", {
+        workspace_id: extraCreated.workspace_id,
+      });
+      if (!tabsCall.isError && (tabsCall.data.tabs ?? []).some((t: any) => t.tab_id === extraCreated.tab_id)) {
+        const tabClose = await callToolRaw("herdr_tab_close", { tab_id: extraCreated.tab_id });
+        assert.equal(tabClose.isError, false, JSON.stringify(tabClose.data).slice(0, 400));
+      } else {
+        log(`        tab ${extraCreated.tab_id} already removed with its last pane`);
+      }
+      const wsClose = await callToolRaw("herdr_workspace_close", {
+        workspace_id: extraCreated.workspace_id,
+      });
+      const wsGone = wsClose.isError && wsClose.data.error?.code === "workspace_not_found";
+      assert.ok(!wsClose.isError || wsGone, JSON.stringify(wsClose.data).slice(0, 400));
+      if (wsGone) {
+        log(`        workspace ${extraCreated.workspace_id} already removed with its last pane`);
+      }
+      const list = await tool("herdr_workspace_list");
+      assert.ok(
+        !(list.workspaces ?? []).some(
+          (ws: any) => ws.workspace_id === extraCreated.workspace_id,
+        ),
+        "spawned workspace still present after close",
+      );
+      extraCreated.pane_id = undefined;
+      extraCreated.tab_id = undefined;
+      extraCreated.workspace_id = undefined;
+      log("        spawned worker fully reclaimed");
     });
 
     log(`\nE2E PASS: ${passedChecks} checks`);
