@@ -10,7 +10,7 @@
 
 ### Q: 调用 `/mcp` 或 `/mailbox/:channel` 返回 `401 Unauthorized`
 - **原因**：服务端设置了 `HERDR_MCP_TOKEN`，但客户端未传 `Authorization: Bearer <token>` 或 `?token=<token>`，或 Token 拼写不一致。
-- **解法**：核对客户端 Header / URL 查询参数中的 Token；若客户端不支持自定义 Header，改用 `http://127.0.0.1:8787/mcp?token=<token>`。
+- **解法**：核对客户端 Header / URL 查询参数中的 Token；若客户端不支持自定义 Header，改用 `http://127.0.0.1:8787/mcp?token=<token>`。如果仅在本机使用且客户端对 Token 支持不佳，也可以直接留空 `HERDR_MCP_TOKEN`（仍受 Loopback Host/Origin 防护）。
 
 ### Q: 返回 `403 Forbidden`（Host / Origin 拒绝）
 - **原因**：即使未设 Token，回环服务默认拒绝非回环 `Host` 或跨站 `Origin`（防 DNS rebinding / CSRF）。

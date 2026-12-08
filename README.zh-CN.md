@@ -51,8 +51,10 @@ graph LR
 ```bash
 git clone https://github.com/wubuku/herdr-mcp-server.git
 cd herdr-mcp-server
-HERDR_MCP_TOKEN="<your-token>" npm start
+npm start
 ```
+
+> **本机免 Token 启动（最省心）：** `HERDR_MCP_TOKEN` **可以留空**。本机单人使用无需强制配置 Token，且部分 MCP 客户端对自定义认证 Header 或 URL Token 支持并不友好；即使不设 Token，服务仍默认仅监听 `127.0.0.1` 并强制校验回环 `Host`/`Origin`（防 CSRF 与 DNS rebinding）。如需额外鉴权，再设置 `HERDR_MCP_TOKEN="<your-token>"`。
 
 默认端点：
 - **MCP**：`http://127.0.0.1:8787/mcp`
@@ -63,27 +65,20 @@ HERDR_MCP_TOKEN="<your-token>" npm start
 
 ### 2. 接入 MCP 客户端
 
-**支持自定义 Header 的客户端（Claude Code / Codex / Cursor 等）：**
+**本机免 Token 接入（兼容所有客户端）：**
 
 ```json
 {
   "mcpServers": {
     "herdr": {
       "type": "streamable-http",
-      "url": "http://127.0.0.1:8787/mcp",
-      "headers": {
-        "Authorization": "Bearer <your-token>"
-      }
+      "url": "http://127.0.0.1:8787/mcp"
     }
   }
 }
 ```
 
-**不支持自定义 Header 的客户端**可通过查询参数传入 Token（并可按需附加 `?session=<name>` 切换 Herdr 会话）：
-
-```text
-http://127.0.0.1:8787/mcp?token=<your-token>&session=default
-```
+若启用了 `HERDR_MCP_TOKEN`，可添加 `"headers": { "Authorization": "Bearer <your-token>" }`，或在不支持自定义 Header 的客户端使用 `http://127.0.0.1:8787/mcp?token=<your-token>`（均可附加 `session=<name>` 切换 Herdr 会话）。
 
 > **提示**：升级并重启服务端后，部分客户端（如 Gemini App）会缓存旧的 `tools/list` 快照；在客户端 MCP 设置中**移除并重新添加**该服务即可刷新全部 46 个工具与 `instructions`。
 

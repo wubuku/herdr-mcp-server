@@ -51,8 +51,10 @@ graph LR
 ```bash
 git clone https://github.com/wubuku/herdr-mcp-server.git
 cd herdr-mcp-server
-HERDR_MCP_TOKEN="<your-token>" npm start
+npm start
 ```
+
+> **Local no-token mode (recommended for easiest setup):** `HERDR_MCP_TOKEN` is **optional** and may be left empty for local-only use. Some MCP clients do not handle custom auth headers or query tokens well; even without a token, the server binds to `127.0.0.1` and enforces loopback `Host`/`Origin` checks (anti-CSRF & DNS rebinding). Set `HERDR_MCP_TOKEN="<your-token>"` if you want Bearer / `?token=` auth enabled.
 
 Default endpoints:
 - **MCP**: `http://127.0.0.1:8787/mcp`
@@ -63,27 +65,20 @@ Default endpoints:
 
 ### 2. Connect Your MCP Client
 
-**Clients supporting custom HTTP headers (Claude Code, Codex, Cursor, etc.):**
+**Local no-token setup (works with all clients):**
 
 ```json
 {
   "mcpServers": {
     "herdr": {
       "type": "streamable-http",
-      "url": "http://127.0.0.1:8787/mcp",
-      "headers": {
-        "Authorization": "Bearer <your-token>"
-      }
+      "url": "http://127.0.0.1:8787/mcp"
     }
   }
 }
 ```
 
-**Clients without custom header support** can pass the token (and optional Herdr session) as query parameters:
-
-```text
-http://127.0.0.1:8787/mcp?token=<your-token>&session=default
-```
+If you set `HERDR_MCP_TOKEN`, pass `"headers": { "Authorization": "Bearer <your-token>" }` — or use `http://127.0.0.1:8787/mcp?token=<your-token>` for clients without custom header support (append `&session=<name>` to target another Herdr session).
 
 > **Tip**: After upgrading and restarting the server, some clients (such as Gemini App) cache the previous `tools/list` snapshot. Remove and re-add the MCP server in client settings to refresh all 46 tools and `instructions`.
 
