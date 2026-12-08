@@ -968,6 +968,56 @@ async function main(): Promise<void> {
       log(`        succeeded=${result.succeeded} failed=${result.failed} blocked=${result.blocked}`);
     });
 
+    await check("UX journey: herdr_smart_prompt executes on spawned unnamed pane", async () => {
+      const marker = `HERDR_UX_SMART_${process.pid}`;
+      const delivered = await tool("herdr_smart_prompt", {
+        target: extraCreated.pane_id,
+        text: `echo ${marker}`,
+        submit_delay_ms: 100,
+      });
+      assert.equal(delivered.sent, true, JSON.stringify(delivered).slice(0, 400));
+      assert.equal(delivered.mode, "pane_send_text", JSON.stringify(delivered).slice(0, 400));
+      await sleep(400);
+      const waited = await tool("herdr_pane_wait_output", {
+        pane_id: extraCreated.pane_id,
+        pattern: marker,
+        timeout_ms: 3_500,
+      });
+      assert.equal(waited.timed_out, false, JSON.stringify(waited).slice(0, 400));
+      log(`        smart_prompt -> pane_send_text verified (${marker})`);
+    });
+
+    await check("UX journey: real PTY worker posts callback to /mailbox/:channel -> MCP reads it", async () => {
+      const uxChannel = `e2e.ux.cb.${process.pid}`;
+      const cbCmd = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(
+        `fetch(${JSON.stringify(`${base}/mailbox/${uxChannel}`)},{method:"POST",headers:{"Content-Type":"application/json","Authorization":"Bearer " + ${JSON.stringify(TOKEN)}},body:JSON.stringify({payload:{status:"done",summary:"ux-callback-ok"},meta:{pane:${JSON.stringify(extraCreated.pane_id)}}})}).then(r=>console.log("UX_CB_HTTP_"+r.status))`,
+      )}`;
+      await tool("herdr_pane_run", {
+        pane_id: extraCreated.pane_id,
+        command: cbCmd,
+      });
+      const waited = await tool("herdr_pane_wait_output", {
+        pane_id: extraCreated.pane_id,
+        pattern: "UX_CB_HTTP_200",
+        timeout_ms: 3_500,
+      });
+      assert.equal(waited.timed_out, false, JSON.stringify(waited).slice(0, 500));
+
+      const received = await tool("herdr_mailbox_read", {
+        channel: uxChannel,
+        consume: true,
+      });
+      assert.equal(received.ok, true, JSON.stringify(received));
+      assert.equal(received.messages.length, 1, JSON.stringify(received));
+      assert.equal(received.messages[0].payload.status, "done", JSON.stringify(received));
+      assert.equal(received.messages[0].payload.summary, "ux-callback-ok", JSON.stringify(received));
+
+      const chRes = await rpc("resources/read", { uri: "herdr://mailbox/channels" });
+      assert.equal(chRes.status, 200, chRes.text);
+      assert.ok(chRes.json.result.contents[0].text.includes(uxChannel), chRes.text);
+      log(`        real PTY worker callback delivered & consumed on ${uxChannel}`);
+    });
+
     await check("herdr_audit_tail returns redacted entries only", async () => {
       const tailed = await tool("herdr_audit_tail", { limit: 200 });
       const serialized = JSON.stringify(tailed);

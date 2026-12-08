@@ -1,194 +1,38 @@
 # herdr-mcp-server
 
-零外部依赖的 [Streamable HTTP MCP Server](https://modelcontextprotocol.io/)，把外部 Agent（Claude、Codex 等）通过 HTTP 连接到本机正在运行的 [Herdr](https://github.com/wubuku/herdr) Unix Socket API。
+> 零外部依赖的 Streamable HTTP MCP Server，让 Claude、Codex、Gemini 等外部 Agent 通过本机 HTTP 安全编排 [Herdr](https://github.com/wubuku/herdr) 中的终端与 CLI Coding Agents。
 
-仅使用 Node.js 内置模块；Node >= 22.18 可直接执行 `.ts`（原生 type stripping）。**v0.3.0** 暴露 **46 个工具**，并提供双向 Mailbox、高阶编排原语、脱敏审计日志，以及 MCP Resources / Prompts。
+**当前版本：`v0.3.0`** · **Node.js `>= 22.18`**（原生运行 `.ts`） · **46 个安全工具** · **5 个 Resources** · **2 个 Prompts** · **双向 HTTP Mailbox** · **脱敏审计日志**
 
-## 架构
+## 核心特性
 
-```
-External Agent (Claude / Codex / ...)
-        │  POST /mcp · JSON-RPC 2.0 · Bearer <token> 或 ?token=
-        │  POST/GET /mailbox/<channel> · 结构化双向消息
-        │  ?session= 可路由到指定 Herdr 会话
-        ▼
-herdr-mcp-server v0.3.0 (Node >= 22.18, 零依赖)
-        │  ├─ events.subscribe 后台环形缓冲（合成 agent.status_changed）
-        │  ├─ MailboxStore（64 频道 × 100 条，进程内有界）
-        │  ├─ AuditLogger（200 条环形缓冲 + 可选 JSONL 落盘，严格脱敏）
-        │  ├─ Resources / Prompts / 内置 CLI Agent 操作指南
-        │  └─ newline-delimited JSON over Unix Domain Socket
-        ▼
-~/.config/herdr/herdr.sock
-        ▼
-Herdr → Workspaces / Worktrees / Tabs / Panes / Coding Agents
-```
+- **统一派活**：`herdr_smart_prompt` 自动区分 Herdr 命名 Agent 与手动启动的 TUI Agent（如 `cbc`），先检 `blocked` 并自动补发回车。
+- **高阶编排**：`herdr_agents_digest` 低 token 发现、`herdr_spawn_worker` 一键拉起 worker 并登记所有权、`herdr_fanout_prompt` 并发派发与失败隔离。
+- **双向回调通道**：`POST/GET /mailbox/:channel` + `herdr_mailbox_*` 工具，支持 Herdr 内 worker 完成后主动回传结构化 JSON。
+- **内置 CLI Agent 指南**：`initialize.instructions` 与 `herdr://guide/cli-agents` 自动教会外部 Agent 处理 TUI 回车、交互菜单、CodeBuddy 权限/切换 `/model`、Kimi `ctrl+s` 注入与 `esc` 打断。
+- **本机安全防线**：默认绑定 `127.0.0.1`、强制 Loopback Host/Origin 防护、所有权白名单关闭保护、脱敏审计日志，刻意不暴露 `server.stop` 与 `worktree.remove`。
 
-路由：`GET /health`（健康检查）、`POST/GET/DELETE /mcp`（JSON-RPC）、`POST/GET /mailbox/:channel`（双向消息）。`GET /mcp` 返回 405，`DELETE /mcp` 返回 204；`/health` 含 `herdr.version`、`herdr.protocol`、`events.connected`、所有权摘要与 mailbox 频道数。
+## 快速开始（面向用户）
 
-## 启动
+### 1. 前置条件
+
+1. 本机已安装 **Node.js `>= 22.18`**（`node -v` 检查）。
+2. 本机已启动 **Herdr**，且 socket `~/.config/herdr/herdr.sock` 可访问。
+
+### 2. 启动与连通性检查
 
 ```bash
-npm start
+# 推荐：设置本机访问 Token 启动
+HERDR_MCP_TOKEN="<your-token>" npm start
 ```
 
-默认监听 `http://127.0.0.1:8787/mcp`，健康检查 `http://127.0.0.1:8787/health`。
+默认端点：`http://127.0.0.1:8787/mcp`（MCP）、`/health`（健康检查）、`/mailbox/<channel>`（双向消息）。访问 `GET http://127.0.0.1:8787/health` 返回 `"ok": true` 与 `"events": { "connected": true }` 即表示已连通 Herdr。
 
-建议始终设置 Token；留空会关闭鉴权，但仍保留 Loopback Host/Origin 防护（仅限本机开发）：
+> 如需指向其他 Herdr 会话，可传 `HERDR_SESSION=work` 或 `HERDR_SOCKET_PATH=/path/to/herdr.sock`。完整配置见 [`.env.example`](.env.example) 与 [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md)。
 
-```bash
-HERDR_MCP_TOKEN="your-secret-token" npm start
-```
+### 3. 接入 MCP 客户端
 
-指向另一个 Herdr 会话或显式 socket：
-
-```bash
-HERDR_SESSION=work HERDR_MCP_TOKEN="your-secret-token" npm start
-# 或
-HERDR_SOCKET_PATH=/path/to/herdr.sock HERDR_MCP_TOKEN="your-secret-token" npm start
-```
-
-可复制 `.env.example` 为 `.env` 后由进程管理器注入（本服务自身不读取 `.env`）。
-
-## 环境变量
-
-| 变量 | 默认值 | 说明 |
-| --- | --- | --- |
-| `HERDR_MCP_HOST` | `127.0.0.1` | HTTP 监听地址，强烈建议保持本机回环 |
-| `HERDR_MCP_PORT` | `8787` | HTTP 监听端口 |
-| `HERDR_MCP_TOKEN` | 空 | Token，可经 `Authorization: Bearer <token>` 或 `?token=<token>` 传入；留空则关闭鉴权 |
-| `HERDR_SESSION` | `default` | Herdr 会话名，解析为 `~/.config/herdr/sessions/<name>/herdr.sock`；请求也可用 `?session=<name>` 临时切换 |
-| `HERDR_SOCKET_PATH` | 自动 | 显式 Unix socket 路径，优先级高于 `HERDR_SESSION` |
-| `HERDR_MCP_MAX_WAIT_MS` | `120000` | 阻塞型调用（`agent_prompt` / `agent_wait` / `pane_wait_output`）的等待上限 |
-| `HERDR_MCP_REQUEST_TIMEOUT_MS` | `15000` | 非阻塞 socket 请求超时 |
-| `HERDR_MCP_ENABLE_EVENTS` | `1` | 启用后台 `events.subscribe` 事件缓冲（`0` 关闭） |
-| `HERDR_MCP_EVENT_BUFFER_SIZE` | `500` | 事件环形缓冲容量 |
-| `HERDR_MCP_MAILBOX_MAX_CHANNELS` | `64` | Mailbox 最大频道数 |
-| `HERDR_MCP_MAILBOX_MAX_MESSAGES` | `100` | 每频道最大消息数（超出丢弃最旧） |
-| `HERDR_MCP_AUDIT_BUFFER_SIZE` | `200` | 审计环形缓冲容量 |
-| `HERDR_MCP_AUDIT_LOG_PATH` | 空 | 非空则追加写入 JSONL 审计日志（父目录须存在） |
-| `HERDR_MCP_ALLOW_UNOWNED_CLOSE` | `0` | 默认只允许关闭本进程创建的资源；设为 `1` 放宽（不推荐） |
-| `HERDR_MCP_ALLOW_REMOTE_ORIGIN` | `0` | 仅在可信反向代理后设为 `1`，放宽 Loopback Origin 校验 |
-
-socket 解析顺序：`HERDR_SOCKET_PATH` > `HERDR_SESSION` > `XDG_CONFIG_HOME/herdr/herdr.sock` > `~/.config/herdr/herdr.sock`。`?session=` 名称限制为 `^[A-Za-z0-9._-]{1,64}$`，防止路径穿越。
-
-## 双向 Mailbox（v0.3.0）
-
-进程内、有界、可寻址的结构化消息通道，供两个外部 Agent 做请求/回调闭环。
-
-**HTTP**（与 `/mcp` 共用鉴权与 Loopback 防护）：
-
-```bash
-curl -sf -X POST http://127.0.0.1:8787/mailbox/task-123 \
-  -H 'Content-Type: application/json' -H 'Authorization: Bearer <token>' \
-  -d '{"payload":{"status":"done","summary":"ok"},"meta":{"sender":"worker"}}'
-
-curl -sf 'http://127.0.0.1:8787/mailbox/task-123?since_seq=0&limit=50&consume=true' \
-  -H 'Authorization: Bearer <token>'
-```
-
-- 频道名匹配 `^[A-Za-z0-9._-]{1,64}$`，非法频道返回 400 `invalid_channel`；频道数超限返回 429。
-- `seq` 每频道单调递增；`GET` 只返回 `seq > since_seq` 的消息，`consume=true` 原子取出；`latest_seq` 在 `clear` / `consume` 后保持不变。
-- `herdr://mailbox/channels` Resource 只暴露频道名、消息数与 `latest_seq`，不暴露正文。
-
-**MCP 工具**：`herdr_mailbox_post` / `herdr_mailbox_read` / `herdr_mailbox_clear`，参数与 HTTP 一一对应。
-
-## 工具清单（46 个）
-
-所有工具均带 MCP annotations：只读工具 `readOnlyHint=true`，控制类工具 `readOnlyHint=false`，全部 `destructiveHint=false`（避免 Gemini 等客户端弹出审批确认）。
-
-**连通性、事件与发现**
-
-- `herdr_ping` — 检查 Herdr 连通性、版本、protocol 与 capabilities
-- `herdr_session_snapshot` — 一次调用抓取整个会话快照（workspace / tab / pane / agent）
-- `herdr_agents_digest` — **v0.3.0**：精简 agent 摘要表（仅 pane_id / status / workspace / revision / focused），大幅省 token
-- `herdr_events_poll` — 从后台事件环形缓冲增量读取生命周期事件，并由 `pane.updated` 合成 `agent.status_changed`
-- `herdr_notification_show` — 在前台 Herdr UI 弹出通知（标题、正文、声音）
-- `herdr_workspace_list` / `herdr_tab_list` / `herdr_pane_list` — 分层列出工作区 / 标签页 / 终端窗格
-- `herdr_agent_list` / `herdr_agent_get` / `herdr_agent_explain` — Agent 列表、单个查询与检测判定诊断
-
-**Workspace / Worktree**
-
-- `herdr_workspace_create` / `herdr_workspace_rename` / `herdr_workspace_focus` / `herdr_workspace_close`
-- `herdr_worktree_list` / `herdr_worktree_create` / `herdr_worktree_open` — Git worktree 生命周期（默认 `focus=false`）
-
-**Tab 与 Pane**
-
-- `herdr_tab_create` / `herdr_tab_rename` / `herdr_tab_close`
-- `herdr_pane_get` / `herdr_pane_layout` / `herdr_pane_process_info` / `herdr_pane_rename` / `herdr_pane_focus` / `herdr_pane_close`
-- `herdr_pane_read`（支持 `since_revision` / `tail_lines`）、`herdr_pane_split`、`herdr_pane_run`
-- `herdr_pane_send_text`（`submit=true` 自动回车）、`herdr_pane_send_keys`、`herdr_pane_wait_output`（默认 3500ms，超时优雅降级）
-
-**Agent 生命周期与编排**
-
-- `herdr_agent_start` — 在空闲 shell pane 中启动 agent，默认等待 interactive-ready
-- `herdr_smart_prompt` — 统一入口：命名 agent 走 `agent.prompt`，手动 TUI agent 自动回退到 `pane.send_text` + 延迟回车；先检查 blocked
-- `herdr_spawn_worker` — **v0.3.0**：一键创建 workspace / tab / split pane，可选拉起命名 agent 或执行自定义命令，并自动登记所有权供安全回收
-- `herdr_fanout_prompt` — **v0.3.0**：并发向多目标派活（并发上限 8），单目标失败写入 `results[i]` 但不中断整批
-- `herdr_agent_prompt` / `herdr_agent_wait` / `herdr_agent_read` / `herdr_agent_send_keys` / `herdr_agent_rename`
-
-**Mailbox 与审计（v0.3.0）**
-
-- `herdr_mailbox_post` / `herdr_mailbox_read` / `herdr_mailbox_clear` — 双向结构化消息
-- `herdr_audit_tail` — 读取脱敏审计条目（`since_seq` / `limit`）
-
-### P0–P2.3 能力映射
-
-| 阶段 | 能力 | 对应工具 / 机制 |
-| --- | --- | --- |
-| P0 | 5s 客户端超时治理与事件感知 | `herdr_events_poll`、`agent_wait` / `pane_wait_output` 默认 3500ms + `timed_out` 优雅降级 |
-| P0 | 命名 Agent 与手动 TUI 统一 | `herdr_smart_prompt` |
-| P0 | 增量读取节省 token | `pane_read` / `agent_read` 的 `since_revision` / `tail_lines` |
-| P0 | 本机防护与灵活接入 | Loopback Host/Origin 校验、`?token=`、`?session=` |
-| P1 | 临时资源安全回收 | `pane_close` / `tab_close` / `workspace_close` 所有权白名单 |
-| P1 | 多工作树编排 | `worktree_list` / `worktree_create` / `worktree_open` |
-| P2 | 诊断与 UI 聚焦 | `agent_explain`、`pane_focus`、`workspace_focus` |
-| v0.3.0 | 双向 Mailbox | `POST/GET /mailbox/:channel` + 3 个 mailbox 工具 |
-| v0.3.0 | 高阶编排 | `herdr_agents_digest` / `herdr_spawn_worker` / `herdr_fanout_prompt` |
-| v0.3.0 | 脱敏审计 | `src/audit.ts` 环形缓冲 + 可选 JSONL + `herdr_audit_tail` |
-| v0.3.0 | MCP 上下文与模板 | 5 个 Resources、2 个 Prompts、内置 CLI Agent 指南 |
-
-设计与验收依据见 [`docs/GAP-ANALYSIS-AND-ROADMAP.md`](docs/GAP-ANALYSIS-AND-ROADMAP.md) 与 [`docs/V0.3-ORCHESTRATION-AND-MAILBOX-PLAN.md`](docs/V0.3-ORCHESTRATION-AND-MAILBOX-PLAN.md)。
-
-### 安全边界
-
-- 刻意**不暴露** `server.stop` 与 `worktree.remove`。
-- `workspace.close` / `tab.close` / `pane.close` 默认严格受所有权白名单限制：仅能关闭本 MCP Server 进程创建的资源；放宽需显式设置 `HERDR_MCP_ALLOW_UNOWNED_CLOSE=1`。
-- Token 留空时仍校验 Loopback Host/Origin，抵御 DNS rebinding 与跨站请求；`?token=` 与 Header 均支持 timing-safe 比较。
-- 创建类工具默认 `focus=false`；`herdr_agent_prompt` 默认异步返回，避免长任务拖垮 HTTP 请求。
-- 审计日志只记录工具名 / 参数**键名** / 状态码 / 耗时 / 错误码；token、Authorization、prompt 正文、请求 query 均不入日志，脱敏失败时丢弃该条记录。
-- 阻塞型调用默认 3500ms 并优雅降级，统一受 `HERDR_MCP_MAX_WAIT_MS` 上限约束。
-
-## MCP Resources 与 Prompts
-
-`initialize` 声明 `tools` + `resources` + `prompts` 能力，并返回 `instructions`（内置 CLI Agent 操作指南）。
-
-**5 个只读 Resource**
-
-| URI | 内容 |
-| --- | --- |
-| `herdr://agents/digest` | 精简 agent 摘要（JSON） |
-| `herdr://events/recent` | 最近缓冲事件（JSON） |
-| `herdr://mailbox/channels` | 频道名 / 消息数 / latest_seq（JSON，无正文） |
-| `herdr://ownership/summary` | 本进程创建的 workspace / tab / pane（JSON） |
-| `herdr://guide/cli-agents` | 内置 CLI Agent 操作指南（Markdown） |
-
-**2 个 Prompt**
-
-- `herdr_external_orchestration_guide` — 外部 Agent 编排最佳实践
-- `herdr_delegate_with_callback` — 生成"派活 + 完成后 `POST /mailbox/<channel>` 回传"的任务模板（必填 `target`、`task`、`callback_channel`）
-
-## 内置 CLI Agent 操作指南：5 条核心技巧
-
-1. **未被识别的手动 TUI Agent**：优先 `herdr_smart_prompt`（命名 agent 走 `agent.prompt`，手动 TUI 自动回退 `pane.send_text` + 延迟 Enter）；直接调用 `herdr_pane_send_text` 时务必加 `submit: true` 或随后 `herdr_pane_send_keys(keys=['Enter'])`。
-2. **交互式选择菜单**：先用 `herdr_pane_read` 看提示（`Enter to select · ↑/↓ to navigate · Esc to cancel`），再用 `herdr_pane_send_keys` 的 `up` / `down` / `enter` / `esc` 导航。
-3. **CodeBuddy（`cbc`）专项**：在 `Do you want to proceed(...` 确认菜单用 `up`/`down` + `enter` 选择非交互权限模式；免费额度耗尽时发 `/model` + `enter`，再用上下键切到低成本付费模型。
-4. **打断与引导忙碌 Agent**：Kimi Code 用 `ctrl+s` 把消息注入当前模型调用；CodeBuddy 及多数 CLI Agent 用 `esc` 打断当前回合后再提交新指令。
-5. **短超时与 Mailbox 回调**：用 `herdr_events_poll(since_seq)` + `herdr_pane_read(since_revision, tail_lines)` 代替长阻塞等待；让 Herdr worker 完成后把结构化 JSON POST 到 `/mailbox/<channel>`，再用 `herdr_mailbox_read` 收取。
-
-## MCP 客户端接入
-
-Streamable HTTP 端点：`http://127.0.0.1:8787/mcp`，带 `Authorization: Bearer <token>` 头。
+支持自定义 Header 的客户端（Claude / Codex / Cursor 等）：
 
 ```json
 {
@@ -197,20 +41,57 @@ Streamable HTTP 端点：`http://127.0.0.1:8787/mcp`，带 `Authorization: Beare
       "type": "streamable-http",
       "url": "http://127.0.0.1:8787/mcp",
       "headers": {
-        "Authorization": "Bearer <token>"
+        "Authorization": "Bearer <your-token>"
       }
     }
   }
 }
 ```
 
-无法设置自定义 Header 的客户端可改用查询参数：`http://127.0.0.1:8787/mcp?token=<token>`；追加 `?session=<name>` 可把本次请求路由到指定 Herdr 会话。部分客户端使用 `type: "http"`，按客户端要求选择即可。
+不支持自定义 Header 的客户端可改用查询参数（可同时附加 `?session=<name>` 切换 Herdr 会话）：
 
-## 开发
-
-```bash
-npm test          # 单元测试 + HTTP 集成测试（零外部依赖）
-npm run test:e2e  # 真实 Herdr live E2E（临时端口 + 40 项场景 + 零残留校验）
+```text
+http://127.0.0.1:8787/mcp?token=<your-token>
 ```
 
-单元测试覆盖 Unix Socket 客户端、错误映射、agent 启动就绪轮询、事件缓冲与状态合成、所有权白名单、Mailbox 边界、审计脱敏、Resources/Prompts，以及完整 MCP HTTP 生命周期。`npm run test:e2e` 会自行起停临时服务端，不会影响 8787 上正在运行的实例。
+> 升级重启服务端后，若客户端（如 Gemini App）仍显示旧工具数，在客户端 MCP 设置中**移除并重新添加**即可刷新到全部 46 个工具。
+
+## 常见用户场景
+
+### 场景 A：低 Token 发现与统一派活
+
+1. 调用 `herdr_agents_digest` 查看当前在线 Agent（省去全量快照的大段上下文）。
+2. 调用 `herdr_smart_prompt(target="<name或pane_id>", text="...")` 派活；若目标正卡在权限菜单，工具会拒绝误输入并返回当前屏幕尾部。
+3. 使用 `herdr_events_poll` + `herdr_pane_read(since_revision, tail_lines)` 增量跟踪进度，避开 5 秒客户端超时。
+
+### 场景 B：一键拉起 Worker + Mailbox 回调闭环
+
+1. 调用 `herdr_spawn_worker(cwd="/path/to/repo", label="worker-1", command="cbc")` 创建隔离工作区/窗格并自动登记所有权。
+2. 用 `herdr_delegate_with_callback` Prompt 生成带回传指令的任务，worker 完成后向 `POST http://127.0.0.1:8787/mailbox/<channel>` 提交 JSON 摘要（`{"payload":{"status":"done","summary":"..."}}`）。
+3. 外部 Agent 调用 `herdr_mailbox_read(channel="<channel>", consume=true)` 收取结果，最后用 `herdr_workspace_close` 安全回收临时资源。
+
+### 场景 C：内置 CLI Agent 5 条核心技巧（自动下发给客户端）
+
+1. **手动 TUI 提交**：优先 `herdr_smart_prompt`；直接用 `herdr_pane_send_text` 务必加 `submit: true` 或补发 `herdr_pane_send_keys(["Enter"])`。
+2. **交互式菜单**：观察 `Enter to select · ↑/↓ to navigate · Esc to cancel`，用 `up`/`down`/`enter`/`esc` 导航。
+3. **CodeBuddy 权限与额度**：`Do you want to proceed(...` 用上下键 + 回车确认；免费额度耗尽发 `/model` + 回车切换低价付费模型。
+4. **打断与引导忙碌 Agent**：Kimi Code 发 `ctrl+s` 直接注入上下文；CodeBuddy 及多数 Agent 发 `esc` 打断当前回合。
+5. **短超时与回调**：用 `herdr_events_poll` + 增量读取替代长阻塞等待。
+
+## 测试与验收
+
+```bash
+npm test          # 单元测试 + Mock HTTP 集成测试（零外部依赖）
+npm run test:e2e  # 真实 Herdr 端到端用户体验级验收测试（临时端口，零残留，不影响 8787）
+```
+
+## 文档导航
+
+- **文档导航中心 & 决策树**：[`docs/index.md`](docs/index.md)
+- **完整 API / 46 工具 / Resources / 环境变量**：[`docs/API-REFERENCE.md`](docs/API-REFERENCE.md)
+- **系统架构与设计决策**：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
+- **分层约束与依赖矩阵**：[`docs/LAYERS.md`](docs/LAYERS.md)
+- **质量与安全规范**：[`docs/QUALITY.md`](docs/QUALITY.md)
+- **验证管线与验收标准**：[`docs/HARNESS.md`](docs/HARNESS.md)
+- **常见问题与排障**：[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)
+- **AI Agent 导航入口**：[`AGENTS.md`](AGENTS.md) · **版本记录**：[`CHANGELOG.md`](CHANGELOG.md)

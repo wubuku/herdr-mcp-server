@@ -1,3 +1,5 @@
+> **[ARCHIVED / 历史文档]** 本文档为 v0.2.0 规划快照（基线 `14ec86a`），对应功能已实施完毕。部分早期草案参数（如 `cursor`）在实现时已演进；最新契约请以 [`docs/API-REFERENCE.md`](../API-REFERENCE.md) 与 `src/` 为准。
+
 # GAP-ANALYSIS-AND-ROADMAP — herdr-mcp-server
 
 > **状态**：`live`（规划中，与 `src/` 并行开发隔离；本文档不包含实现）
