@@ -1,7 +1,7 @@
 {
   "name": "herdr-mcp-server",
   "version": "0.3.0",
-  "description": "Zero-dependency Streamable HTTP MCP server bridging external agents to Herdr's local Unix socket API",
+  "description": "Zero-dependency Streamable HTTP MCP server bridging external AI agents (Claude, Codex, Gemini, Cursor) to Herdr's local Unix socket API",
   "type": "module",
   "engines": {
     "node": ">=22.18.0"
@@ -14,9 +14,24 @@
   "keywords": [
     "herdr",
     "mcp",
+    "mcp-server",
     "model-context-protocol",
     "streamable-http",
-    "coding-agents"
+    "ai-agents",
+    "coding-agents",
+    "claude",
+    "codex",
+    "gemini",
+    "terminal-orchestration",
+    "zero-dependency"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "homepage": "https://github.com/wubuku/herdr-mcp-server#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wubuku/herdr-mcp-server.git"
+  },
+  "bugs": {
+    "url": "https://github.com/wubuku/herdr-mcp-server/issues"
+  }
 }

@@ -12,7 +12,7 @@
 
 ## 2. Documentation Index
 
-- **人类首页 & 用户指南**: [README.md](README.md)
+- **人类首页 & 用户指南**: [README.md](README.md) (EN) · [README.zh-CN.md](README.zh-CN.md) (中文) · [LICENSE](LICENSE)
 - **文档总导航（含决策树）**: [docs/index.md](docs/index.md)
 - **系统架构与设计决策**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **分层模型与依赖矩阵**: [docs/LAYERS.md](docs/LAYERS.md)

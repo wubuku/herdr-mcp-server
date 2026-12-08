@@ -21,7 +21,7 @@ graph TD
 
 | 优先级 | 文档 | 受众 | 内容摘要 |
 | --- | --- | --- | --- |
-| P0 | [`README.md`](../README.md) | 人类用户 | 快速启动、客户端接入、常见工作流、CLI Agent 5 条核心技巧 |
+| P0 | [`README.md`](../README.md) / [`README.zh-CN.md`](../README.zh-CN.md) | 人类用户 | 快速启动、客户端接入、常见工作流、CLI Agent 5 条核心技巧 |
 | P0 | [`AGENTS.md`](../AGENTS.md) | AI Agent | 仓库地图、模块职责、常用命令与安全硬约束（`CLAUDE.md` 软链指向它） |
 | P1 | [`CHANGELOG.md`](../CHANGELOG.md) | 全体 | v0.1.0 → v0.3.0 发布变更记录 |
 | P1 | [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) | 开发者 / Agent | 系统上下文、模块拓扑、请求数据流与核心设计决策 |

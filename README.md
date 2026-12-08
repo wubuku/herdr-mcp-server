@@ -1,38 +1,69 @@
 # herdr-mcp-server
 
-> 零外部依赖的 Streamable HTTP MCP Server，让 Claude、Codex、Gemini 等外部 Agent 通过本机 HTTP 安全编排 [Herdr](https://github.com/wubuku/herdr) 中的终端与 CLI Coding Agents。
+<p align="center">
+  <strong>Zero-dependency Streamable HTTP MCP Server for orchestrating local <a href="https://github.com/wubuku/herdr">Herdr</a> workspaces, terminals, and CLI coding agents.</strong>
+</p>
 
-**当前版本：`v0.3.0`** · **Node.js `>= 22.18`**（原生运行 `.ts`） · **46 个安全工具** · **5 个 Resources** · **2 个 Prompts** · **双向 HTTP Mailbox** · **脱敏审计日志**
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
+  <img src="https://img.shields.io/badge/node-%3E%3D22.18-brightgreen.svg" alt="Node.js >= 22.18">
+  <img src="https://img.shields.io/badge/dependencies-0-success.svg" alt="Zero Dependencies">
+  <img src="https://img.shields.io/badge/MCP-Streamable%20HTTP-purple.svg" alt="MCP Streamable HTTP">
+  <img src="https://img.shields.io/badge/tools-46-informational.svg" alt="46 Safe Tools">
+</p>
 
-## 核心特性
+<p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
 
-- **统一派活**：`herdr_smart_prompt` 自动区分 Herdr 命名 Agent 与手动启动的 TUI Agent（如 `cbc`），先检 `blocked` 并自动补发回车。
-- **高阶编排**：`herdr_agents_digest` 低 token 发现、`herdr_spawn_worker` 一键拉起 worker 并登记所有权、`herdr_fanout_prompt` 并发派发与失败隔离。
-- **双向回调通道**：`POST/GET /mailbox/:channel` + `herdr_mailbox_*` 工具，支持 Herdr 内 worker 完成后主动回传结构化 JSON。
-- **内置 CLI Agent 指南**：`initialize.instructions` 与 `herdr://guide/cli-agents` 自动教会外部 Agent 处理 TUI 回车、交互菜单、CodeBuddy 权限/切换 `/model`、Kimi `ctrl+s` 注入与 `esc` 打断。
-- **本机安全防线**：默认绑定 `127.0.0.1`、强制 Loopback Host/Origin 防护、所有权白名单关闭保护、脱敏审计日志，刻意不暴露 `server.stop` 与 `worktree.remove`。
+---
 
-## 快速开始（面向用户）
+Connect **Claude Code**, **Codex**, **Gemini**, **Cursor**, or any Streamable HTTP [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) client directly to your local [Herdr](https://github.com/wubuku/herdr) session (`~/.config/herdr/herdr.sock`) — with **zero npm dependencies**, native TypeScript execution on Node `>= 22.18`, built-in safety guardrails, bidirectional worker callbacks, and an embedded CLI agent field guide.
 
-### 1. 前置条件
+## Why `herdr-mcp-server`?
 
-1. 本机已安装 **Node.js `>= 22.18`**（`node -v` 检查）。
-2. 本机已启动 **Herdr**，且 socket `~/.config/herdr/herdr.sock` 可访问。
+- **Zero dependencies, instant startup**: Pure Node.js built-ins + native TypeScript type stripping (`v0.3.0`). No `npm install`, no build step.
+- **Unified prompting (`herdr_smart_prompt`)**: Automatically routes named Herdr agents via `agent.prompt` and manually launched TUI agents (such as `cbc` / Claude) via `pane.send_text` + delayed `Enter`, with a pre-flight `blocked` guard.
+- **High-level orchestration**: Token-efficient `herdr_agents_digest`, one-shot `herdr_spawn_worker` (auto-tracks ownership for safe cleanup), and `herdr_fanout_prompt` (up to 8 concurrent targets with per-target failure isolation).
+- **Bidirectional HTTP Mailbox**: `POST/GET /mailbox/:channel` + `herdr_mailbox_*` tools let workers inside Herdr push structured JSON callbacks back to your orchestrating agent.
+- **Built-in CLI Agent Field Guide**: Automatically delivered via MCP `initialize.instructions` and `herdr://guide/cli-agents` so connected agents know how to submit TUI prompts, navigate interactive menus, handle CodeBuddy permissions/`/model` switching, interrupt with `esc`, and steer Kimi Code with `ctrl+s`.
+- **Local-first security**: Binds to `127.0.0.1` by default, enforces loopback `Host`/`Origin` anti-CSRF checks even without a token, gates close operations via an in-process ownership whitelist, redacts audit logs fail-closed, and intentionally never exposes `server.stop` or `worktree.remove`.
 
-### 2. 启动与连通性检查
+## Architecture
+
+```mermaid
+graph LR
+    Client["External MCP Client (Claude / Codex / Gemini / Cursor)"] -->|"POST /mcp (JSON-RPC 2.0)"| Server["herdr-mcp-server (Node >= 22.18 · 0 deps)"]
+    Worker["Herdr CLI Worker"] -->|"POST /mailbox/:channel"| Server
+    Server -->|"NDJSON over Unix Socket"| Herdr[("Herdr (~/.config/herdr/herdr.sock)")]
+    Herdr --> Targets["Workspaces · Worktrees · Tabs · Panes · CLI Agents"]
+```
+
+## Quick Start
+
+### Prerequisites
+
+- **Node.js `>= 22.18`** (`node -v`)
+- **Herdr** running locally with `~/.config/herdr/herdr.sock` available
+
+### 1. Clone & Start
 
 ```bash
-# 推荐：设置本机访问 Token 启动
+git clone https://github.com/wubuku/herdr-mcp-server.git
+cd herdr-mcp-server
 HERDR_MCP_TOKEN="<your-token>" npm start
 ```
 
-默认端点：`http://127.0.0.1:8787/mcp`（MCP）、`/health`（健康检查）、`/mailbox/<channel>`（双向消息）。访问 `GET http://127.0.0.1:8787/health` 返回 `"ok": true` 与 `"events": { "connected": true }` 即表示已连通 Herdr。
+Default endpoints:
+- **MCP**: `http://127.0.0.1:8787/mcp`
+- **Health check**: `GET http://127.0.0.1:8787/health` (returns `"ok": true` and `"events": { "connected": true }`)
+- **Mailbox**: `POST/GET http://127.0.0.1:8787/mailbox/<channel>`
 
-> 如需指向其他 Herdr 会话，可传 `HERDR_SESSION=work` 或 `HERDR_SOCKET_PATH=/path/to/herdr.sock`。完整配置见 [`.env.example`](.env.example) 与 [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md)。
+> Need another Herdr session? Pass `HERDR_SESSION=work` or `HERDR_SOCKET_PATH=/path/to/herdr.sock`. See [`.env.example`](.env.example) for all 15 environment variables.
 
-### 3. 接入 MCP 客户端
+### 2. Connect Your MCP Client
 
-支持自定义 Header 的客户端（Claude / Codex / Cursor 等）：
+**Clients supporting custom HTTP headers (Claude Code, Codex, Cursor, etc.):**
 
 ```json
 {
@@ -48,50 +79,60 @@ HERDR_MCP_TOKEN="<your-token>" npm start
 }
 ```
 
-不支持自定义 Header 的客户端可改用查询参数（可同时附加 `?session=<name>` 切换 Herdr 会话）：
+**Clients without custom header support** can pass the token (and optional Herdr session) as query parameters:
 
 ```text
-http://127.0.0.1:8787/mcp?token=<your-token>
+http://127.0.0.1:8787/mcp?token=<your-token>&session=default
 ```
 
-> 升级重启服务端后，若客户端（如 Gemini App）仍显示旧工具数，在客户端 MCP 设置中**移除并重新添加**即可刷新到全部 46 个工具。
+> **Tip**: After upgrading and restarting the server, some clients (such as Gemini App) cache the previous `tools/list` snapshot. Remove and re-add the MCP server in client settings to refresh all 46 tools and `instructions`.
 
-## 常见用户场景
+## Everyday Workflows
 
-### 场景 A：低 Token 发现与统一派活
+### Low-Token Discovery & Unified Prompting
 
-1. 调用 `herdr_agents_digest` 查看当前在线 Agent（省去全量快照的大段上下文）。
-2. 调用 `herdr_smart_prompt(target="<name或pane_id>", text="...")` 派活；若目标正卡在权限菜单，工具会拒绝误输入并返回当前屏幕尾部。
-3. 使用 `herdr_events_poll` + `herdr_pane_read(since_revision, tail_lines)` 增量跟踪进度，避开 5 秒客户端超时。
+1. Call `herdr_agents_digest` for a compact list of live agents instead of dumping full session snapshots.
+2. Send work with `herdr_smart_prompt(target="<name-or-pane-id>", text="...")` — if the target is waiting at an approval menu, it returns the terminal tail instead of typing blindly.
+3. Track progress without hitting 5-second MCP client timeouts using `herdr_events_poll(since_seq)` and incremental `herdr_pane_read(since_revision, tail_lines)`.
 
-### 场景 B：一键拉起 Worker + Mailbox 回调闭环
+### One-Shot Worker Spawn + Mailbox Callback
 
-1. 调用 `herdr_spawn_worker(cwd="/path/to/repo", label="worker-1", command="cbc")` 创建隔离工作区/窗格并自动登记所有权。
-2. 用 `herdr_delegate_with_callback` Prompt 生成带回传指令的任务，worker 完成后向 `POST http://127.0.0.1:8787/mailbox/<channel>` 提交 JSON 摘要（`{"payload":{"status":"done","summary":"..."}}`）。
-3. 外部 Agent 调用 `herdr_mailbox_read(channel="<channel>", consume=true)` 收取结果，最后用 `herdr_workspace_close` 安全回收临时资源。
+1. Spawn an isolated worker with `herdr_spawn_worker(cwd="/path/to/repo", label="worker-1", command="cbc")` (automatically registered in the ownership whitelist).
+2. Use the `herdr_delegate_with_callback` MCP Prompt so the worker POSTs `{"payload":{"status":"done","summary":"..."}}` to `/mailbox/<channel>` when finished.
+3. Consume the structured result via `herdr_mailbox_read(channel="<channel>", consume=true)` and clean up safely with `herdr_workspace_close`.
 
-### 场景 C：内置 CLI Agent 5 条核心技巧（自动下发给客户端）
+### Built-In CLI Agent Tips (Auto-Injected via `initialize.instructions`)
 
-1. **手动 TUI 提交**：优先 `herdr_smart_prompt`；直接用 `herdr_pane_send_text` 务必加 `submit: true` 或补发 `herdr_pane_send_keys(["Enter"])`。
-2. **交互式菜单**：观察 `Enter to select · ↑/↓ to navigate · Esc to cancel`，用 `up`/`down`/`enter`/`esc` 导航。
-3. **CodeBuddy 权限与额度**：`Do you want to proceed(...` 用上下键 + 回车确认；免费额度耗尽发 `/model` + 回车切换低价付费模型。
-4. **打断与引导忙碌 Agent**：Kimi Code 发 `ctrl+s` 直接注入上下文；CodeBuddy 及多数 Agent 发 `esc` 打断当前回合。
-5. **短超时与回调**：用 `herdr_events_poll` + 增量读取替代长阻塞等待。
+1. **Manual TUI submission**: Prefer `herdr_smart_prompt`; when calling `herdr_pane_send_text` directly, always set `submit: true` or follow up with `herdr_pane_send_keys(["Enter"])`.
+2. **Interactive menus**: Watch for `Enter to select · ↑/↓ to navigate · Esc to cancel` and drive with `up` / `down` / `enter` / `esc`.
+3. **CodeBuddy dialogs & quota**: Confirm `Do you want to proceed(...` menus with `up`/`down` + `enter`; if free quota runs out, send `/model` + `enter` to pick a low-cost paid model.
+4. **Steering busy agents**: Send `ctrl+s` to inject queued input into Kimi Code; send `esc` to interrupt CodeBuddy and most CLI agents.
+5. **Short timeouts**: All blocking waits default to `3500ms` and degrade gracefully with `timed_out: true` + latest state.
 
-## 测试与验收
+## Surface Overview (`v0.3.0`)
+
+- **46 Tools** (all annotated `destructiveHint: false`): connectivity & events, workspace/worktree/tab/pane control, `herdr_smart_prompt`, `herdr_agents_digest`, `herdr_spawn_worker`, `herdr_fanout_prompt`, `herdr_mailbox_*`, `herdr_audit_tail`.
+- **5 Read-Only Resources**: `herdr://agents/digest`, `herdr://events/recent`, `herdr://mailbox/channels`, `herdr://ownership/summary`, `herdr://guide/cli-agents`.
+- **2 Prompts**: `herdr_external_orchestration_guide`, `herdr_delegate_with_callback`.
+
+## Testing & Verification
 
 ```bash
-npm test          # 单元测试 + Mock HTTP 集成测试（零外部依赖）
-npm run test:e2e  # 真实 Herdr 端到端用户体验级验收测试（临时端口，零残留，不影响 8787）
+npm test          # Unit + mock HTTP integration tests (zero external dependencies)
+npm run test:e2e  # Live end-to-end UX acceptance suite against real Herdr (ephemeral port, zero residue)
 ```
 
-## 文档导航
+## Documentation
 
-- **文档导航中心 & 决策树**：[`docs/index.md`](docs/index.md)
-- **完整 API / 46 工具 / Resources / 环境变量**：[`docs/API-REFERENCE.md`](docs/API-REFERENCE.md)
-- **系统架构与设计决策**：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-- **分层约束与依赖矩阵**：[`docs/LAYERS.md`](docs/LAYERS.md)
-- **质量与安全规范**：[`docs/QUALITY.md`](docs/QUALITY.md)
-- **验证管线与验收标准**：[`docs/HARNESS.md`](docs/HARNESS.md)
-- **常见问题与排障**：[`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)
-- **AI Agent 导航入口**：[`AGENTS.md`](AGENTS.md) · **版本记录**：[`CHANGELOG.md`](CHANGELOG.md)
+Detailed engineering docs live in `docs/` (written in Chinese):
+
+- **Documentation Hub**: [`docs/index.md`](docs/index.md)
+- **Full API, 46 Tools & Env Reference**: [`docs/API-REFERENCE.md`](docs/API-REFERENCE.md)
+- **Architecture & Layer Model**: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/LAYERS.md`](docs/LAYERS.md)
+- **Quality, Security & Verification Harness**: [`docs/QUALITY.md`](docs/QUALITY.md) · [`docs/HARNESS.md`](docs/HARNESS.md)
+- **Troubleshooting**: [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md)
+- **AI Agent Navigation & Changelog**: [`AGENTS.md`](AGENTS.md) · [`CHANGELOG.md`](CHANGELOG.md)
+
+## License
+
+[MIT](LICENSE) © 2026 wubuku
