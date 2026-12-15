@@ -987,6 +987,24 @@ async function main(): Promise<void> {
       log(`        smart_prompt -> pane_send_text verified (${marker})`);
     });
 
+    await check("UX journey: smart_prompt default submit delay is 300ms", async () => {
+      const marker = `HERDR_UX_DELAY_${process.pid}`;
+      const delivered = await tool("herdr_smart_prompt", {
+        target: extraCreated.pane_id,
+        text: `echo ${marker}`,
+      });
+      assert.equal(delivered.sent, true, JSON.stringify(delivered).slice(0, 400));
+      assert.equal(delivered.submit_delay_ms, 300, JSON.stringify(delivered).slice(0, 400));
+      assert.equal(delivered.submit_method, "delayed_enter", JSON.stringify(delivered).slice(0, 400));
+      const waited = await tool("herdr_pane_wait_output", {
+        pane_id: extraCreated.pane_id,
+        pattern: marker,
+        timeout_ms: 3_500,
+      });
+      assert.equal(waited.timed_out, false, JSON.stringify(waited).slice(0, 400));
+      log(`        default submit_delay_ms=${delivered.submit_delay_ms}`);
+    });
+
     await check("UX journey: real PTY worker posts callback to /mailbox/:channel -> MCP reads it", async () => {
       const uxChannel = `e2e.ux.cb.${process.pid}`;
       const cbCmd = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(

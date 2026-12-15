@@ -861,7 +861,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
           type: "integer",
           minimum: 0,
           maximum: 5000,
-          description: "Delay in ms before sending Enter when using pane_send_text fallback (default 150).",
+          description: "Delay in ms before sending Enter when using pane_send_text fallback (default 300; Codex uses a deterministic paste boundary instead).",
         },
         allow_blocked: {
           type: "boolean",
@@ -1238,7 +1238,7 @@ export const HERDR_TOOLS: McpToolDefinition[] = [
           type: "integer",
           minimum: 0,
           maximum: 5000,
-          description: "Delay in ms before Enter when using pane_send_text fallback (default 150).",
+          description: "Delay in ms before Enter when using pane_send_text fallback (default 300; Codex uses a deterministic paste boundary instead).",
         },
         allow_blocked: {
           type: "boolean",
@@ -1482,6 +1482,7 @@ export function createToolExecutor(options: ToolRegistryOptions) {
     let resolvedPaneId = target;
     let agentName: string | undefined;
     let agentStatus: string | undefined;
+    let agentKind: string | undefined;
 
     try {
       const info = await client.request("agent.get", { target });
@@ -1492,6 +1493,7 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           agentName = agent.name;
         }
         if (typeof agent.agent_status === "string") agentStatus = agent.agent_status;
+        if (typeof agent.agent === "string") agentKind = agent.agent;
       }
     } catch {
       const paneInfo = await client.request("pane.get", { pane_id: target });
@@ -1499,6 +1501,7 @@ export function createToolExecutor(options: ToolRegistryOptions) {
       if (pane) {
         if (typeof pane.pane_id === "string") resolvedPaneId = pane.pane_id;
         if (typeof pane.agent_status === "string") agentStatus = pane.agent_status;
+        if (typeof pane.agent === "string") agentKind = pane.agent;
       }
     }
 
@@ -1541,6 +1544,27 @@ export function createToolExecutor(options: ToolRegistryOptions) {
       }
     }
 
+    // Codex buffers bracketed-paste bursts and rewrites a too-soon Enter into a
+    // newline, leaving the text in the input box without submitting. Herdr's own
+    // agent.prompt solves this with a non-character "right" key as a deterministic
+    // paste boundary. Mirror that here with a single pane.send_input so text and
+    // the boundary+Enter keystrokes land in one enqueue (no split-send race).
+    if (typeof agentKind === "string" && agentKind.toLowerCase() === "codex") {
+      await client.request("pane.send_input", {
+        pane_id: resolvedPaneId,
+        text,
+        keys: ["right", "Enter"],
+      });
+      return {
+        sent: true,
+        mode: "pane_send_input",
+        submit_method: "codex_paste_boundary",
+        pane_id: resolvedPaneId,
+        submitted: true,
+        submit_delay_ms: submitDelayMs,
+      };
+    }
+
     await client.request("pane.send_text", { pane_id: resolvedPaneId, text });
     if (submitDelayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, submitDelayMs));
@@ -1549,6 +1573,7 @@ export function createToolExecutor(options: ToolRegistryOptions) {
     return {
       sent: true,
       mode: "pane_send_text",
+      submit_method: "delayed_enter",
       pane_id: resolvedPaneId,
       submitted: true,
       submit_delay_ms: submitDelayMs,
@@ -2052,7 +2077,7 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           const text = requireNonEmptyString(args, "text");
           const allowBlocked = optionalBoolean(args, "allow_blocked") ?? false;
           const rawDelay = args.submit_delay_ms;
-          let submitDelayMs = 150;
+          let submitDelayMs = 300;
           if (rawDelay !== undefined && rawDelay !== null) {
             if (
               typeof rawDelay !== "number" ||
@@ -2070,6 +2095,11 @@ export function createToolExecutor(options: ToolRegistryOptions) {
             allowBlocked,
             submitDelayMs,
           });
+          // A blocked target means nothing was sent. Surface it as an error so a
+          // calling agent cannot mistake it for a successful delivery and wait.
+          if (delivered.blocked === true) {
+            return { ...okResult(delivered), isError: true };
+          }
           return okResult(delivered);
         }
 
@@ -2404,7 +2434,7 @@ export function createToolExecutor(options: ToolRegistryOptions) {
           const rawConcurrency = optionalPositiveInt(args, "concurrency") ?? 4;
           const concurrency = Math.min(Math.max(rawConcurrency, 1), 8);
           const rawDelay = args.submit_delay_ms;
-          let submitDelayMs = 150;
+          let submitDelayMs = 300;
           if (rawDelay !== undefined && rawDelay !== null) {
             if (
               typeof rawDelay !== "number" ||

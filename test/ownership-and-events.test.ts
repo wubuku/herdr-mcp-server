@@ -137,7 +137,7 @@ describe("Tools P0-P1 logic (smart_prompt, since_revision, tail_lines, short wai
     const exec = createToolExecutor({ client: fakeClient, maxWaitMs: 60_000 });
 
     const blockedRes = await exec("herdr_smart_prompt", { target: "wF:p3", text: "run tests" });
-    assert.equal(blockedRes.isError, false);
+    assert.equal(blockedRes.isError, true);
     assert.equal(blockedRes.structuredContent?.sent, false);
     assert.equal(blockedRes.structuredContent?.blocked, true);
     assert.match(String(blockedRes.structuredContent?.screen_tail), /Allow bash/);
@@ -167,6 +167,71 @@ describe("Tools P0-P1 logic (smart_prompt, since_revision, tail_lines, short wai
     assert.deepEqual(
       calls.map((c) => c.method),
       ["agent.get", "agent.prompt"],
+    );
+  });
+
+  it("herdr_smart_prompt uses a deterministic Codex paste boundary and defaults to 300ms", async () => {
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    let agentGetSucceeds = true;
+    const fakeClient = {
+      request: async (method: string, params: Record<string, unknown>) => {
+        calls.push({ method, params });
+        if (method === "agent.get") {
+          if (!agentGetSucceeds) throw new Error("not found");
+          return { agent: { pane_id: "w9:p9", agent: "codex", agent_status: "idle" } };
+        }
+        if (method === "pane.get") {
+          return { pane: { pane_id: "w9:p9", agent: "codex", agent_status: "idle" } };
+        }
+        return { type: "ok" };
+      },
+    } as unknown as HerdrClient;
+    const exec = createToolExecutor({ client: fakeClient, maxWaitMs: 60_000 });
+
+    const res = await exec("herdr_smart_prompt", { target: "w9:p9", text: "hello codex" });
+    assert.equal(res.isError, false, JSON.stringify(res.structuredContent));
+    assert.equal(res.structuredContent?.mode, "pane_send_input");
+    assert.equal(res.structuredContent?.submit_method, "codex_paste_boundary");
+    assert.equal(res.structuredContent?.submit_delay_ms, 300);
+    assert.deepEqual(
+      calls.map((c) => c.method),
+      ["agent.get", "pane.send_input"],
+    );
+    const sent = calls.find((c) => c.method === "pane.send_input");
+    assert.equal(sent?.params.pane_id, "w9:p9");
+    assert.equal(sent?.params.text, "hello codex");
+    assert.deepEqual(sent?.params.keys, ["right", "Enter"]);
+
+    // Same detection when agent.get fails and we resolve through pane.get.
+    calls.length = 0;
+    agentGetSucceeds = false;
+    const res2 = await exec("herdr_smart_prompt", { target: "w9:p9", text: "second" });
+    assert.equal(res2.structuredContent?.mode, "pane_send_input");
+    assert.deepEqual(
+      calls.map((c) => c.method),
+      ["agent.get", "pane.get", "pane.send_input"],
+    );
+
+    // Non-Codex keeps the two-step fallback with the new 300ms default.
+    calls.length = 0;
+    const fakeNonCodex = {
+      request: async (method: string, params: Record<string, unknown>) => {
+        calls.push({ method, params });
+        if (method === "agent.get") throw new Error("not found");
+        if (method === "pane.get") {
+          return { pane: { pane_id: "w8:p8", agent: "claude", agent_status: "idle" } };
+        }
+        return { type: "ok" };
+      },
+    } as unknown as HerdrClient;
+    const execNonCodex = createToolExecutor({ client: fakeNonCodex, maxWaitMs: 60_000 });
+    const res3 = await execNonCodex("herdr_smart_prompt", { target: "w8:p8", text: "plain" });
+    assert.equal(res3.structuredContent?.mode, "pane_send_text");
+    assert.equal(res3.structuredContent?.submit_method, "delayed_enter");
+    assert.equal(res3.structuredContent?.submit_delay_ms, 300);
+    assert.deepEqual(
+      calls.map((c) => c.method),
+      ["agent.get", "pane.get", "pane.send_text", "pane.send_keys"],
     );
   });
 
